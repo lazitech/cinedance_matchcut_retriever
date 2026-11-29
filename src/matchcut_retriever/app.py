@@ -214,6 +214,69 @@ class QueryEngine:
             return None
         return str(target)
 
+    @property
+    def clip_link_dir(self) -> Path:
+        """Where named symlinks to full source clips live (see :meth:`clip_video`)."""
+        return Path(self.library_root) / "cache" / "clip_links"
+
+    def hit_frame(self, clip_id: str, keyframe_id: str | None, t_s: float | None) -> int | None:
+        """0-based frame index of a result's keyframe in its source clip.
+
+        Uses the frame index recorded at keyframe extraction; falls back to
+        ``round(t_s * fps)`` with the video's actual frame rate.
+        """
+        row = self.library.keyframe(keyframe_id) if keyframe_id is not None else None
+        value = getattr(row, "frame_idx", None) if row is not None else None
+        if value is not None and not (isinstance(value, float) and np.isnan(value)):
+            return int(value)
+        if t_s is None or self.paths is None:
+            return None
+        import cv2
+        capture = cv2.VideoCapture(str(Path(self.paths.video_root) / f"{clip_id}.mp4"))
+        fps = float(capture.get(cv2.CAP_PROP_FPS) or 0.0)
+        capture.release()
+        return int(round(float(t_s) * fps)) if fps > 0 else None
+
+    def clip_video(self, clip_id: str, keyframe_id: str | None = None, t_s: float | None = None):
+        """Return ``(path, frame_idx)`` for the full, unmodified source clip of a result.
+
+        The path is a symlink named ``<clip_id>_frame<N>.mp4`` (N = 0-based index of the
+        retrieved keyframe), so the file the viewer plays or downloads carries the hit frame.
+        Returns ``(None, frame_idx)`` and sets ``last_message`` when the source is unavailable.
+        """
+        self.last_message = None
+        frame_idx = self.hit_frame(clip_id, keyframe_id, t_s)
+        if self.paths is None:
+            self.last_message = "video root is not configured"
+            return None, frame_idx
+        source = Path(self.paths.video_root) / f"{clip_id}.mp4"
+        if not source.is_file():
+            self.last_message = f"source video is missing: {source}"
+            return None, frame_idx
+        suffix = f"_frame{frame_idx}" if frame_idx is not None else ""
+        link = self.clip_link_dir / f"{clip_id}{suffix}.mp4"
+        link.parent.mkdir(parents=True, exist_ok=True)
+        if not (link.is_symlink() and os.readlink(link) == str(source)):
+            temp = link.with_name(f".{link.name}.{os.getpid()}.{threading.get_ident()}")
+            try:
+                temp.unlink()
+            except FileNotFoundError:
+                pass
+            os.symlink(source, temp)
+            os.replace(temp, link)
+        return str(link), frame_idx
+
+    def allowed_paths(self) -> list[str]:
+        """Directories Gradio must be allowed to serve files from.
+
+        Gradio resolves symlinks before its allow-list check, so the video root itself
+        must be listed for the clip symlinks to be served.
+        """
+        allowed = [str(self.video_cache_dir), str(self.clip_link_dir)]
+        if self.paths is not None:
+            allowed.append(str(Path(self.paths.video_root)))
+        return allowed
+
 
 __all__ = ["Candidate", "QueryEngine", "cut_shot_clip"]
 
@@ -260,7 +323,9 @@ def build_app(engine: QueryEngine | None = None, **engine_kwargs):
     if engine is None:
         engine = QueryEngine(**engine_kwargs)
     cfg = engine.config
-    with gr.Blocks(title="Match-Cut Retriever") as app:
+    # Gradio copies every served file (full source clips are tens of MB) into its cache;
+    # drop copies older than 4 h every 30 min so the cache cannot grow without bound.
+    with gr.Blocks(title="Match-Cut Retriever", delete_cache=(1800, 4 * 3600)) as app:
         gr.Markdown("# CineDance Match-Cut Retriever\nUpload an image and click a subject to search matching shots.")
         with gr.Row():
             image = gr.Image(label="Query image", type="numpy")
@@ -282,7 +347,8 @@ def build_app(engine: QueryEngine | None = None, **engine_kwargs):
         timings = gr.Markdown()
         gallery = gr.Gallery(label="Results (top: candidate shot, bottom: aligned overlay)", columns=4, height=900, object_fit="contain", show_label=True)
         breakdown = gr.JSON(label="Result breakdown")
-        video = gr.Video(label="Shot clip", interactive=False)
+        video_info = gr.Markdown()
+        video = gr.Video(label="Source clip (full, original)", interactive=False)
         state = gr.State({"prepared": None, "items": []})
         result_state = gr.State([])
 
@@ -328,24 +394,33 @@ def build_app(engine: QueryEngine | None = None, **engine_kwargs):
 
         def on_result(result_list, evt: gr.SelectData = None):
             if evt is None or evt.index is None or not result_list:
-                return {}, None
+                return {}, "", None
             idx = evt.index[0] if isinstance(evt.index, (tuple, list)) else evt.index
             try:
                 result = result_list[int(idx)]
             except (IndexError, TypeError, ValueError):
-                return {"error": "selected result is unavailable"}, None
+                return {"error": "selected result is unavailable"}, "", None
             breakdown = result.to_dict()
+            frame_idx = None
             try:
-                path = engine.shot_video(result.clip_id, result.shot_no)
+                path, frame_idx = engine.clip_video(result.clip_id, result.keyframe_id, result.t_s)
             except Exception as exc:
                 path = None
                 breakdown["error"] = str(exc)
-            if path is None:
+            breakdown["hit_frame_idx"] = frame_idx
+            if path is None and "error" not in breakdown:
                 breakdown["error"] = (
                     getattr(engine, "last_message", None)
-                    or "unable to create the shot video"
+                    or "unable to open the source clip"
                 )
-            return breakdown, path
+            info = f"**Clip** `{result.clip_id}`"
+            if frame_idx is not None:
+                info += f" · **hit frame {frame_idx}** (0-based)"
+            if result.t_s is not None:
+                info += f" at {float(result.t_s):.2f} s"
+            if result.start_s is not None and result.end_s is not None:
+                info += f" · shot {result.shot_no} spans {result.start_s:.2f}–{result.end_s:.2f} s"
+            return breakdown, info, path
 
         # This module uses postponed annotations, so `gr.SelectData` above is only a string that
         # Gradio cannot resolve (gr is a local import); without the real class it never injects
@@ -358,9 +433,10 @@ def build_app(engine: QueryEngine | None = None, **engine_kwargs):
         image.select(on_select, [image], [prepared_view, candidates, warnings, state], queue=False)
         candidates.change(on_candidate, [candidates, state], [prepared_view, state])
         search_btn.click(do_search, [candidates, state, mode, semantic, min_subject, k, min_scale, max_scale, max_translate, max_rot], [gallery, timings, breakdown, result_state])
-        gallery.select(on_result, [result_state], [breakdown, video])
+        gallery.select(on_result, [result_state], [breakdown, video_info, video])
     # Gradio only serves files from cwd/temp unless the directory is allowed at launch.
-    app.matchcut_allowed_paths = [str(engine.video_cache_dir)]
+    allowed_paths = getattr(engine, "allowed_paths", None)
+    app.matchcut_allowed_paths = allowed_paths() if callable(allowed_paths) else [str(engine.video_cache_dir)]
     app.matchcut_engine = engine
     return app
 
@@ -384,6 +460,19 @@ def main(argv=None):
     import signal
     if hasattr(signal, "SIGUSR1"):
         faulthandler.register(signal.SIGUSR1, all_threads=True)
+    if not os.environ.get("GRADIO_TEMP_DIR"):
+        # Gradio copies every served file (full source clips included) into its temp dir;
+        # keep that on the library disk instead of the shared system /tmp.
+        root = args.library_root
+        if root is None:
+            try:
+                root = load_paths(args.config).library_root
+            except FileNotFoundError:
+                root = None
+        if root is not None:
+            temp_dir = Path(root) / "cache" / "gradio"
+            temp_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            os.environ["GRADIO_TEMP_DIR"] = str(temp_dir)
     app = build_app(library_root=args.library_root, config=args.config, retrieval_config=args.retrieval_config, device=args.device, preload=args.preload)
     if not args.no_warmup:
         app.matchcut_engine.warm_up()

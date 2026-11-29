@@ -138,11 +138,15 @@ def test_build_app_with_injected_engine_does_not_launch(tmp_path):
     app = build_app(engine)
     assert app is not None
     # Shot clips live under the library, so launch() must allow that directory.
-    assert app.matchcut_allowed_paths == [str(engine.video_cache_dir)]
+    assert str(engine.video_cache_dir) in app.matchcut_allowed_paths
+    assert str(engine.clip_link_dir) in app.matchcut_allowed_paths
 
 
-def test_main_configures_and_launches_app(monkeypatch):
+def test_main_configures_and_launches_app(monkeypatch, tmp_path):
     calls = {}
+    # main() points Gradio's temp dir at the library; setenv lets monkeypatch restore it.
+    monkeypatch.setenv("GRADIO_TEMP_DIR", "")
+    library = str(tmp_path / "library")
 
     class FakeEngine:
         def warm_up(self):
@@ -164,14 +168,16 @@ def test_main_configures_and_launches_app(monkeypatch):
         return FakeApp()
 
     monkeypatch.setattr(app_module, "build_app", fake_build_app)
-    assert app_module.main(["--library-root", "/tmp/library", "--host", "0.0.0.0", "--port", "8123", "--share"]) == 0
-    assert calls["build"]["library_root"] == "/tmp/library"
+    assert app_module.main(["--library-root", library, "--host", "0.0.0.0", "--port", "8123", "--share"]) == 0
+    assert calls["build"]["library_root"] == library
+    assert app_module.os.environ["GRADIO_TEMP_DIR"] == str(tmp_path / "library" / "cache" / "gradio")
+    assert (tmp_path / "library" / "cache" / "gradio").is_dir()
     assert calls["queued"] is True
     assert calls["launch"] == {"server_name": "0.0.0.0", "server_port": 8123, "share": True,
                                "allowed_paths": ["/tmp/library/cache/shot_clips"]}
     # Models are loaded before serving so the first click does not pay the cold start.
     assert calls["warm_up"] == 1
-    assert app_module.main(["--library-root", "/tmp/library", "--no-warmup"]) == 0
+    assert app_module.main(["--library-root", library, "--no-warmup"]) == 0
     assert calls["warm_up"] == 1
 
 
@@ -219,3 +225,78 @@ def test_gallery_panel_stacks_candidate_over_overlay(tmp_path):
     panel, caption = app_module._result_gallery_item(engine, image, mask, results[0], 1)
     assert panel.shape == (440, 320, 3)
     assert caption.startswith("#1 ")
+
+
+def _clip_engine(tmp_path, keyframe_rows=None):
+    root = _make_root(tmp_path, clips=("a",), frames_per_clip=1)
+    LibraryBuilder(root, [FakeSegmenter("sam2_auto")], FakeEmbedder()).process_clips(["a"])
+    consolidate(root)
+    pd.DataFrame([{"clip_id": "a", "shot_no": 1, "start_s": 0.2, "end_s": 1.8}]).to_parquet(root / "shots.parquet", index=False)
+    if keyframe_rows is not None:
+        keyframes = pd.read_parquet(root / "keyframes.parquet")
+        keyframe_rows(keyframes).to_parquet(root / "keyframes.parquet", index=False)
+    video_root = tmp_path / "videos"
+    video_root.mkdir()
+    writer = cv2.VideoWriter(str(video_root / "a.mp4"), cv2.VideoWriter_fourcc(*"mp4v"), 10, (80, 120))
+    for value in range(20):
+        writer.write(np.full((120, 80, 3), value * 8, dtype=np.uint8))
+    writer.release()
+    paths = Paths(video_root, tmp_path, tmp_path, root, tmp_path)
+    return QueryEngine(library_root=root, paths=paths, sam=FakeSam(), clip=CountingClip()), video_root
+
+
+def test_clip_video_links_full_source_named_with_hit_frame(tmp_path):
+    def set_frame(df):
+        df.loc[df.keyframe_id == "a:1:0", "frame_idx"] = 13
+        return df
+
+    engine, video_root = _clip_engine(tmp_path, set_frame)
+    path, frame_idx = engine.clip_video("a", "a:1:0", 1.3)
+    assert frame_idx == 13
+    link = Path(path)
+    assert link.name == "a_frame13.mp4" and link.is_symlink()
+    assert link.resolve() == (video_root / "a.mp4").resolve()
+    # Re-requesting reuses the same link; the full, unmodified clip is served.
+    assert engine.clip_video("a", "a:1:0", 1.3) == (path, 13)
+    assert link.read_bytes() == (video_root / "a.mp4").read_bytes()
+    allowed = engine.allowed_paths()
+    assert str(video_root) in allowed and str(engine.clip_link_dir) in allowed
+
+    missing_path, _ = engine.clip_video("missing", None, 0.5)
+    assert missing_path is None and "source video is missing" in (engine.last_message or "")
+
+
+def test_hit_frame_falls_back_to_actual_fps(tmp_path):
+    def drop_frame(df):
+        df = df.drop(columns=["frame_idx"])
+        df.loc[df.keyframe_id == "a:1:0", "t_s"] = 1.2
+        return df
+
+    engine, _ = _clip_engine(tmp_path, drop_frame)
+    assert engine.hit_frame("a", "a:1:0", 1.2) == 12  # 10 fps video
+    path, frame_idx = engine.clip_video("a", "a:1:0", 1.2)
+    assert frame_idx == 12 and Path(path).name == "a_frame12.mp4"
+
+
+def test_on_result_shows_full_clip_and_hit_frame(tmp_path):
+    import pytest
+
+    gr = pytest.importorskip("gradio")
+    from gradio.helpers import special_args
+
+    engine, _ = _clip_engine(tmp_path)
+    image = np.full((80, 100, 3), 128, dtype=np.uint8)
+    mask = np.zeros((80, 100), dtype=bool)
+    mask[40:56, 50:70] = True
+    results, _, _ = engine.search(image, mask, mode="soft", semantic=0.0, k=5)
+    assert results
+    app = build_app(engine)
+    assert str(engine.clip_link_dir) in app.matchcut_allowed_paths
+    handler = next(dep.fn for dep in app.fns.values() if dep.fn is not None and dep.fn.__name__ == "on_result")
+    event = gr.SelectData(None, {"index": 0, "value": None})
+    args, *_ = special_args(handler, [list(results)], None, event)
+    breakdown, info, path = handler(*args)
+    expected = engine.hit_frame(results[0].clip_id, results[0].keyframe_id, results[0].t_s)
+    assert breakdown["hit_frame_idx"] == expected
+    assert Path(path).name == f"{results[0].clip_id}_frame{expected}.mp4"
+    assert f"hit frame {expected}" in info and "error" not in breakdown
