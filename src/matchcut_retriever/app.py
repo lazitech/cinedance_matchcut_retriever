@@ -46,6 +46,32 @@ def cut_shot_clip(source, start_s: float, end_s: float, target, error_out=None) 
             pass
 
 
+MASK_EXPORT_MAX_AGE_S = 4 * 3600
+
+
+def resize_mask(mask: np.ndarray, shape) -> np.ndarray:
+    """Resize a boolean mask to ``shape`` (h, w) with smooth (bilinear, 0.5) edges."""
+    import cv2
+    height, width = int(shape[0]), int(shape[1])
+    soft = cv2.resize(np.asarray(mask, dtype=np.float32), (width, height), interpolation=cv2.INTER_LINEAR)
+    return soft >= 0.5
+
+
+def mask_to_original(mask: np.ndarray, transform, original_shape) -> np.ndarray:
+    """Map a mask on the prepared image back onto the uploaded image.
+
+    ``prepare_image`` crops the black bars (``transform.crop``) and resizes the crop; the
+    mask is resized back to the crop size and pasted at the crop's position, so pixels in
+    the removed bars are 0.
+    """
+    height, width = int(original_shape[0]), int(original_shape[1])
+    x0, y0, x1, y1 = (int(v) for v in transform.crop)
+    full = np.zeros((height, width), dtype=bool)
+    if x1 > x0 and y1 > y0:
+        full[y0:y1, x0:x1] = resize_mask(mask, (y1 - y0, x1 - x0))
+    return full
+
+
 @dataclass(frozen=True)
 class Candidate:
     """A SAM candidate in prepared-image coordinates."""
@@ -129,12 +155,14 @@ class QueryEngine:
             raise ValueError("image must be an RGB image")
         return np.asarray(arr[..., :3], dtype=np.uint8)
 
-    def candidates(self, image, x: float, y: float):
+    def candidates(self, image, x: float, y: float, return_transform: bool = False):
         """Prepare *image*, map its pixel click, and run point-SAM.
 
         Returns ``(prepared_rgb, candidates)`` where each candidate exposes
         ``mask``, ``score`` and ``area_frac`` (and supports mapping-style
-        access for UI callbacks).
+        access for UI callbacks). With ``return_transform`` it returns
+        ``(prepared_rgb, candidates, transform, (orig_h, orig_w))`` so masks can be
+        mapped back to the uploaded image.
         """
         arr = self._array(image)
         prepared, transform = prepare_image(arr, long_side=640)
@@ -146,6 +174,8 @@ class QueryEngine:
                       area_frac=float(np.asarray(det.mask, dtype=bool).mean()))
             for det in detections
         ]
+        if return_transform:
+            return np.asarray(prepared), candidates, transform, tuple(arr.shape[:2])
         return np.asarray(prepared), candidates
 
     def _clip_vector(self, image: np.ndarray, mask: np.ndarray) -> np.ndarray:
@@ -266,13 +296,75 @@ class QueryEngine:
             os.replace(temp, link)
         return str(link), frame_idx
 
+    @property
+    def mask_export_dir(self) -> Path:
+        """Where downloadable mask PNGs are written (one subdirectory per export)."""
+        return Path(self.library_root) / "cache" / "mask_exports"
+
+    def _write_mask_png(self, mask: np.ndarray, name: str) -> str:
+        """Write a binary mask as an 8-bit PNG (0 / 255) under a fresh export directory.
+
+        Each export gets its own directory so concurrent viewers never overwrite each
+        other's files; exports older than ``MASK_EXPORT_MAX_AGE_S`` are pruned here.
+        """
+        import cv2
+        import shutil
+        import time
+        import uuid
+
+        root = self.mask_export_dir
+        root.mkdir(parents=True, exist_ok=True)
+        cutoff = time.time() - MASK_EXPORT_MAX_AGE_S
+        for old in root.iterdir():
+            try:
+                if old.is_dir() and old.stat().st_mtime < cutoff:
+                    shutil.rmtree(old, ignore_errors=True)
+            except FileNotFoundError:
+                pass
+        directory = root / uuid.uuid4().hex
+        directory.mkdir()
+        path = directory / name
+        if not cv2.imwrite(str(path), np.asarray(mask, dtype=bool).astype(np.uint8) * 255):
+            raise RuntimeError(f"failed to write {path}")
+        return str(path)
+
+    def query_mask_file(self, mask: np.ndarray, transform, original_shape) -> str:
+        """Export a query mask at the resolution of the uploaded image."""
+        full = mask_to_original(mask, transform, original_shape)
+        height, width = full.shape
+        return self._write_mask_png(full, f"query_mask_{width}x{height}.png")
+
+    def result_mask_file(self, clip_id: str, object_id: int, frame_idx: int | None = None) -> str:
+        """Export a result's object mask at the source video's resolution.
+
+        Library masks are stored at keyframe resolution (long side ~640); keyframes cover
+        the whole (bar-free) video frame, so the mask is resized to the video size. Falls
+        back to keyframe resolution when the source video is unavailable.
+        """
+        mask = np.asarray(self.library.mask(int(object_id)), dtype=bool)
+        size = None
+        if self.paths is not None:
+            source = Path(self.paths.video_root) / f"{clip_id}.mp4"
+            if source.is_file():
+                import cv2
+                capture = cv2.VideoCapture(str(source))
+                width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+                height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+                capture.release()
+                if width > 0 and height > 0:
+                    size = (height, width)
+        if size is not None and size != mask.shape:
+            mask = resize_mask(mask, size)
+        suffix = f"_frame{frame_idx}" if frame_idx is not None else f"_object{int(object_id)}"
+        return self._write_mask_png(mask, f"{clip_id}{suffix}_mask.png")
+
     def allowed_paths(self) -> list[str]:
         """Directories Gradio must be allowed to serve files from.
 
         Gradio resolves symlinks before its allow-list check, so the video root itself
         must be listed for the clip symlinks to be served.
         """
-        allowed = [str(self.video_cache_dir), str(self.clip_link_dir)]
+        allowed = [str(self.video_cache_dir), str(self.clip_link_dir), str(self.mask_export_dir)]
         if self.paths is not None:
             allowed.append(str(Path(self.paths.video_root)))
         return allowed
@@ -331,6 +423,7 @@ def build_app(engine: QueryEngine | None = None, **engine_kwargs):
             image = gr.Image(label="Query image", type="numpy")
             prepared_view = gr.Image(label="Prepared image / selected mask", type="numpy", interactive=False)
         candidates = gr.Radio(label="SAM candidates", choices=[], value=None)
+        query_mask_btn = gr.DownloadButton("Download query mask (PNG, uploaded-image size)", value=None, interactive=False)
         warnings = gr.Markdown()
         with gr.Row():
             mode = gr.Radio(["soft", "hard"], value="soft", label="Mode")
@@ -348,37 +441,52 @@ def build_app(engine: QueryEngine | None = None, **engine_kwargs):
         gallery = gr.Gallery(label="Results (top: candidate shot, bottom: aligned overlay)", columns=4, height=900, object_fit="contain", show_label=True)
         breakdown = gr.JSON(label="Result breakdown")
         video_info = gr.Markdown()
+        result_mask_btn = gr.DownloadButton("Download result mask (PNG, source-video size)", value=None, interactive=False)
         video = gr.Video(label="Source clip (full, original)", interactive=False)
         state = gr.State({"prepared": None, "items": []})
         result_state = gr.State([])
 
+        no_download = gr.update(value=None, interactive=False)
+
+        def query_mask_download(st, idx):
+            """Download-button update for candidate ``idx`` (disabled when unavailable)."""
+            try:
+                if st.get("transform") is None or st.get("orig_shape") is None:
+                    return no_download
+                path = engine.query_mask_file(st["items"][idx]["mask"], st["transform"], st["orig_shape"])
+                return gr.update(value=path, interactive=True)
+            except Exception:
+                return no_download
+
         def on_select(img, evt: gr.SelectData = None):
+            empty = {"prepared": None, "items": []}
             if img is None or evt is None or evt.index is None:
-                return gr.update(), gr.update(), "Upload an image and click a subject.", {"prepared": None, "items": []}
+                return gr.update(), gr.update(), "Upload an image and click a subject.", empty, no_download
             try:
                 x, y = evt.index[:2]
-                prepared, items = engine.candidates(img, x, y)
+                prepared, items, transform, orig_shape = engine.candidates(img, x, y, return_transform=True)
+                st = {"prepared": prepared, "items": items, "transform": transform, "orig_shape": orig_shape}
                 if not items:
-                    return prepared, gr.update(choices=[], value=None), "SAM returned no masks at this point.", {"prepared": prepared, "items": []}
+                    return prepared, gr.update(choices=[], value=None), "SAM returned no masks at this point.", st, no_download
                 choices = [f"{i}: {item['area_frac']:.1%} (score {item['score']:.3f})" for i, item in enumerate(items)]
                 # Show candidate zero by default.
                 from .render import _outline
                 preview = _outline(prepared, items[0]["mask"], (255, 70, 40))
-                return preview, gr.update(choices=choices, value=choices[0]), "Select a candidate mask, then Search.", {"prepared": prepared, "items": items}
+                return preview, gr.update(choices=choices, value=choices[0]), "Select a candidate mask, then Search.", st, query_mask_download(st, 0)
             except Exception as exc:
-                return gr.update(), gr.update(), f"Error: {exc}", {"prepared": None, "items": []}
+                return gr.update(), gr.update(), f"Error: {exc}", empty, no_download
 
         def on_candidate(choice, st):
             if not st or st.get("prepared") is None or not choice:
-                return gr.update(), st
+                return gr.update(), st, no_download
             idx = int(str(choice).split(":", 1)[0])
             item = st["items"][idx]
             from .render import _outline
-            return _outline(st["prepared"], item["mask"], (255, 70, 40)), st
+            return _outline(st["prepared"], item["mask"], (255, 70, 40)), st, query_mask_download(st, idx)
 
         def do_search(choice, st, mode_value, semantic_value, min_subject_value, k_value, min_s, max_s, trans, rot):
             if not st or st.get("prepared") is None or not choice:
-                return [], "Click the query image first.", {}, None
+                return [], "Click the query image first.", {}, None, no_download
             idx = int(str(choice).split(":", 1)[0]); item = st["items"][idx]
             results, t, warns = engine.search(st["prepared"], item["mask"], mode_value, semantic_value, int(k_value), min_s, max_s, trans, rot, min_subject_value)
             gallery_items = [_result_gallery_item(engine, st["prepared"], item["mask"], r, rank)
@@ -390,16 +498,17 @@ def build_app(engine: QueryEngine | None = None, **engine_kwargs):
             if t:
                 msg += ("\n" if msg else "") + "Timings: " + ", ".join(f"{key}={value:.3f}s" for key, value in t.items())
                 msg += f" (coarse_method={getattr(results, 'coarse_method', 'exact')})"
-            return gallery_items, msg, {"results": [r.to_dict() for r in results]}, results
+            # A new result list invalidates the previously exported result mask.
+            return gallery_items, msg, {"results": [r.to_dict() for r in results]}, results, no_download
 
         def on_result(result_list, evt: gr.SelectData = None):
             if evt is None or evt.index is None or not result_list:
-                return {}, "", None
+                return {}, "", None, no_download
             idx = evt.index[0] if isinstance(evt.index, (tuple, list)) else evt.index
             try:
                 result = result_list[int(idx)]
             except (IndexError, TypeError, ValueError):
-                return {"error": "selected result is unavailable"}, "", None
+                return {"error": "selected result is unavailable"}, "", None, no_download
             breakdown = result.to_dict()
             frame_idx = None
             try:
@@ -420,7 +529,13 @@ def build_app(engine: QueryEngine | None = None, **engine_kwargs):
                 info += f" at {float(result.t_s):.2f} s"
             if result.start_s is not None and result.end_s is not None:
                 info += f" · shot {result.shot_no} spans {result.start_s:.2f}–{result.end_s:.2f} s"
-            return breakdown, info, path
+            try:
+                mask_path = engine.result_mask_file(result.clip_id, result.object_id, frame_idx)
+                mask_button = gr.update(value=mask_path, interactive=True)
+            except Exception as exc:
+                breakdown["mask_error"] = str(exc)
+                mask_button = no_download
+            return breakdown, info, path, mask_button
 
         # This module uses postponed annotations, so `gr.SelectData` above is only a string that
         # Gradio cannot resolve (gr is a local import); without the real class it never injects
@@ -430,10 +545,12 @@ def build_app(engine: QueryEngine | None = None, **engine_kwargs):
 
         # Keep the click handler synchronous so Gradio preserves SelectData's
         # pixel index before the longer SAM call is queued.
-        image.select(on_select, [image], [prepared_view, candidates, warnings, state], queue=False)
-        candidates.change(on_candidate, [candidates, state], [prepared_view, state])
-        search_btn.click(do_search, [candidates, state, mode, semantic, min_subject, k, min_scale, max_scale, max_translate, max_rot], [gallery, timings, breakdown, result_state])
-        gallery.select(on_result, [result_state], [breakdown, video_info, video])
+        image.select(on_select, [image], [prepared_view, candidates, warnings, state, query_mask_btn], queue=False)
+        candidates.change(on_candidate, [candidates, state], [prepared_view, state, query_mask_btn])
+        search_btn.click(do_search, [candidates, state, mode, semantic, min_subject, k, min_scale, max_scale, max_translate, max_rot], [gallery, timings, breakdown, result_state, result_mask_btn])
+        # A new upload invalidates the query mask exported for the previous image.
+        image.change(lambda _img: no_download, [image], [query_mask_btn], queue=False)
+        gallery.select(on_result, [result_state], [breakdown, video_info, video, result_mask_btn])
     # Gradio only serves files from cwd/temp unless the directory is allowed at launch.
     allowed_paths = getattr(engine, "allowed_paths", None)
     app.matchcut_allowed_paths = allowed_paths() if callable(allowed_paths) else [str(engine.video_cache_dir)]

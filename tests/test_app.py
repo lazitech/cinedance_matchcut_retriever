@@ -295,8 +295,89 @@ def test_on_result_shows_full_clip_and_hit_frame(tmp_path):
     handler = next(dep.fn for dep in app.fns.values() if dep.fn is not None and dep.fn.__name__ == "on_result")
     event = gr.SelectData(None, {"index": 0, "value": None})
     args, *_ = special_args(handler, [list(results)], None, event)
-    breakdown, info, path = handler(*args)
+    breakdown, info, path, mask_button = handler(*args)
     expected = engine.hit_frame(results[0].clip_id, results[0].keyframe_id, results[0].t_s)
     assert breakdown["hit_frame_idx"] == expected
     assert Path(path).name == f"{results[0].clip_id}_frame{expected}.mp4"
     assert f"hit frame {expected}" in info and "error" not in breakdown
+    # The result-mask download is enabled and named like the clip.
+    assert mask_button["interactive"] is True
+    assert Path(mask_button["value"]).name == f"{results[0].clip_id}_frame{expected}_mask.png"
+    assert str(engine.mask_export_dir) in app.matchcut_allowed_paths
+
+
+def test_mask_to_original_undoes_crop_and_resize():
+    from matchcut_retriever.framing import prepare_image
+
+    image = np.zeros((140, 200, 3), dtype=np.uint8)
+    image[20:120] = 128  # 20-px black bars above and below
+    truth = np.zeros((140, 200), dtype=bool)
+    truth[50:90, 60:140] = True
+    prepared, transform = prepare_image(image, long_side=640)
+    assert transform.crop == (0, 20, 200, 120)
+    small = app_module.resize_mask(truth[20:120], prepared.shape[:2])
+    back = app_module.mask_to_original(small, transform, image.shape[:2])
+    assert back.shape == (140, 200)
+    assert not back[:20].any() and not back[120:].any()
+    iou = (back & truth).sum() / (back | truth).sum()
+    assert iou > 0.95
+
+
+def test_query_mask_file_is_binary_png_at_upload_size(tmp_path):
+    engine = _engine(tmp_path)
+    image = np.zeros((140, 200, 3), dtype=np.uint8)
+    image[20:120] = 128
+    prepared, items, transform, orig_shape = engine.candidates(image, 100, 70, return_transform=True)
+    assert orig_shape == (140, 200) and items
+    path = Path(engine.query_mask_file(items[0]["mask"], transform, orig_shape))
+    assert path.name == "query_mask_200x140.png" and path.parent.parent == engine.mask_export_dir
+    saved = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+    assert saved.shape == (140, 200) and set(np.unique(saved)) <= {0, 255}
+    assert saved[70, 100] == 255 and not saved[:20].any()
+    # Every export gets its own directory, so two viewers never overwrite each other.
+    other = Path(engine.query_mask_file(items[0]["mask"], transform, orig_shape))
+    assert other != path and other.name == path.name
+
+
+def test_result_mask_file_matches_source_video_size(tmp_path):
+    engine, _ = _clip_engine(tmp_path)
+    object_id = 0
+    library_mask = np.asarray(engine.library.mask(object_id), dtype=bool)
+    clip_id = str(engine.library.objects.iloc[object_id].clip_id)
+    path = Path(engine.result_mask_file(clip_id, object_id, 13))
+    assert path.name == f"{clip_id}_frame13_mask.png"
+    saved = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+    assert saved.shape == (120, 80)  # the synthetic source video is 80x120
+    assert set(np.unique(saved)) <= {0, 255}
+    expected = app_module.resize_mask(library_mask, (120, 80))
+    assert ((saved > 0) == expected).all()
+    # Without the source video the mask stays at keyframe resolution.
+    fallback = cv2.imread(engine.result_mask_file("missing", object_id), cv2.IMREAD_UNCHANGED)
+    assert fallback.shape == library_mask.shape
+
+
+def test_select_and_candidate_enable_query_mask_download(tmp_path):
+    import pytest
+
+    gr = pytest.importorskip("gradio")
+    from gradio.helpers import special_args
+
+    engine = _engine(tmp_path)
+    app = build_app(engine)
+    handlers = {dep.fn.__name__: dep.fn for dep in app.fns.values() if dep.fn is not None}
+    image = np.full((90, 160, 3), 128, dtype=np.uint8)
+    event = gr.SelectData(None, {"index": [80, 45], "value": None})
+    args, *_ = special_args(handlers["on_select"], [image], None, event)
+    preview, radio, message, st, button = handlers["on_select"](*args)
+    assert button["interactive"] is True
+    assert Path(button["value"]).name == "query_mask_160x90.png"
+    _, st2, button2 = handlers["on_candidate"](radio["value"], st)
+    assert button2["interactive"] is True and button2["value"] != button["value"]
+    _, _, disabled = handlers["on_candidate"](None, st)
+    assert disabled["interactive"] is False
+    # Searching without a selection and uploading a new image both disable stale downloads.
+    assert handlers["do_search"](None, st, "soft", 0.0, 0.5, 5, 0.8, 1.25, 0.1, 6.0)[-1]["interactive"] is False
+    searched = handlers["do_search"](radio["value"], st, "soft", 0.0, 0.0, 5, 0.8, 1.25, 0.1, 6.0)
+    assert len(searched) == 5 and searched[0] and searched[-1]["interactive"] is False
+    stale = [dep.fn for dep in app.fns.values() if dep.fn is not None and dep.fn.__name__ == "<lambda>"]
+    assert stale and stale[0](image)["interactive"] is False

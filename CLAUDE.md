@@ -160,6 +160,7 @@ bakeoff/、eval/           实验输出
   - 上传图片、点选主体、在候选 mask 之间切换
   - 切换模式、调硬约束参数、调语义滑杆
   - 结果网格；点开某条结果播放**完整的原始 clip**（不重新编码，2026-11-29 用户决定，原来只播命中镜头），文件名为 `<clip_id>_frame<N>.mp4`，N 是命中关键帧在 clip 里的帧号（从 0 开始，取自 `keyframes.parquet` 的 `frame_idx`），界面上同时显示帧号、秒数和镜头起止时间
+  - 两个下载按钮（2026-12-01 用户要求）：查询主体 mask（PNG 0/255，上传原图分辨率，裁掉的黑边处为 0，`query_mask_<W>x<H>.png`）；选中结果的对象 mask（库里 640 宽的 mask 双线性放大到原始视频分辨率后取 0.5 阈值，`<clip_id>_frame<N>_mask.png`）。文件写在 `<library>/cache/mask_exports/<uuid>/`，超过 4 小时自动删
   - 用 `share=True` 开公开链接（走代理）
 
 ### 6.5 评估
