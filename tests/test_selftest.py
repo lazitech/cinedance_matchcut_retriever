@@ -73,6 +73,8 @@ def test_summarize_records_recall_arithmetic():
         {"sample_index": 1, "area_frac": .05, "segmenter": "x", "results": {"gt": {"soft": {"rank": 11, "timing_s": .4}}}},
         {"sample_index": 2, "area_frac": .2, "segmenter": "y", "results": {"gt": {"soft": {"rank": None, "timing_s": .6}}}},
     ]
+    for record in records:
+        record["level_presets"] = {"soft": {"cost_weight": 0.1}}
     summary = summarize_records(records)
     entry = summary["modes"]["gt"]["soft"]
     assert entry["n"] == 3
@@ -354,3 +356,50 @@ def test_fake_sam_candidate_selection(tmp_path):
     assert rec["sam"]["best_index"] == 1
     assert rec["sam"]["best_iou"] > rec["sam"]["candidate_0_iou"]
     assert summary["sam"]["n"] == 1
+
+
+@pytest.mark.parametrize("change", ["missing", "different"])
+def test_resume_rejects_existing_records_with_incompatible_level_presets(tmp_path, change):
+    root = _build(tmp_path / "lib")
+    out = tmp_path / "out"
+    kwargs = dict(n=2, seed=4, mask_source="gt", modes=("soft", "hard"),
+                  k_max=5, device="cpu", workers=1)
+    run_selftest(root, out, **kwargs)
+    records_path = out / "records.jsonl"
+    records = [json.loads(line) for line in records_path.read_text().splitlines()]
+    if change == "missing":
+        del records[0]["level_presets"]
+    else:
+        records[0]["level_presets"]["hard"]["cost_weight"] = 0.0
+    records_path.write_text("".join(json.dumps(record) + "\n" for record in records))
+    before = {path.name: path.read_bytes() for path in out.iterdir() if path.is_file()}
+    with pytest.raises(ValueError, match="existing records were produced with different match-level presets; choose a new output directory"):
+        run_selftest(root, out, **kwargs)
+    assert {path.name: path.read_bytes() for path in out.iterdir() if path.is_file()} == before
+
+
+@pytest.mark.parametrize("change", ["all_missing", "mixed_missing", "different", "summary_different"])
+def test_summarize_only_rejects_incompatible_level_presets(tmp_path, change):
+    root = _build(tmp_path / "lib")
+    out = tmp_path / "out"
+    run_selftest(root, out, n=2, seed=4, mask_source="gt", modes=("soft", "hard"),
+                 k_max=5, device="cpu", workers=1)
+    records_path = out / "records.jsonl"
+    records = [json.loads(line) for line in records_path.read_text().splitlines()]
+    summary_path = out / "summary.json"
+    if change == "all_missing":
+        for record in records:
+            del record["level_presets"]
+    elif change == "mixed_missing":
+        del records[0]["level_presets"]
+    elif change == "different":
+        records[0]["level_presets"]["hard"]["cost_weight"] = 0.0
+    else:
+        summary = json.loads(summary_path.read_text())
+        summary["level_presets"]["hard"]["cost_weight"] = 0.0
+        summary_path.write_text(json.dumps(summary))
+    records_path.write_text("".join(json.dumps(record) + "\n" for record in records))
+    before = {path.name: path.read_bytes() for path in out.iterdir() if path.is_file()}
+    with pytest.raises(ValueError, match="match-level presets"):
+        main(["--out", str(out), "--summarize-only"])
+    assert {path.name: path.read_bytes() for path in out.iterdir() if path.is_file()} == before

@@ -185,11 +185,23 @@ def _bucket(area_frac: float) -> str:
     return "<2%" if area_frac < 0.02 else ("2-10%" if area_frac < 0.10 else ">=10%")
 
 
+def _validate_level_presets(contexts, expected, operation: str) -> None:
+    """Reject legacy or incompatible match-level results before reusing them."""
+    if any(context.get("level_presets") is None or context["level_presets"] != expected
+           for context in contexts):
+        raise ValueError(
+            f"Cannot {operation} self-test: existing records were produced with different "
+            "match-level presets; choose a new output directory"
+        )
+
+
 def summarize_records(records: Iterable[dict[str, Any]], k_values: tuple[int, ...] = (1, 10, 50)) -> dict[str, Any]:
     records = list(records)
     fingerprints = {record.get("eligible_pool_fingerprint") for record in records}
     if len(fingerprints) > 1:
         raise ValueError("Cannot merge self-test records: eligible candidate pool fingerprints differ or are missing; use records from the same pool")
+    if records:
+        _validate_level_presets(records, records[0].get("level_presets"), "merge")
     summary: dict[str, Any] = {"n": len(records), "modes": {}, "sam": {}}
     if records:
         for key in _FILTER_CONTEXT_KEYS:
@@ -314,6 +326,7 @@ def run_selftest(library_root: str | Path, out: str | Path, n: int = 200, seed: 
         previous_contexts = [*previous_records, previous_summary]
     if any(context.get("eligible_pool_fingerprint") != pool_fingerprint for context in previous_contexts):
         raise ValueError("Cannot resume self-test: eligible candidate pool fingerprint changed or is missing; choose a new output directory")
+    _validate_level_presets(previous_contexts, settings["level_presets"], "resume")
     for record in previous_records:
         index = int(record["sample_index"])
         mismatch = index < 0 or index >= len(sample_ids) or int(record["object_id"]) != sample_ids[index]
@@ -424,6 +437,7 @@ def main(argv: list[str] | None = None) -> int:
                 summary.update({key: previous[key] for key in _FILTER_CONTEXT_KEYS if key in previous})
             elif previous.get("eligible_pool_fingerprint") is not None and previous["eligible_pool_fingerprint"] != summary.get("eligible_pool_fingerprint"):
                 raise ValueError("Cannot merge self-test records: eligible candidate pool fingerprint differs from the saved summary; use records from the same pool")
+            _validate_level_presets([previous], summary.get("level_presets"), "merge")
         _write_text_atomic(summary_path, json.dumps(summary, indent=2, sort_keys=True) + "\n")
         _write_text_atomic(out / "summary.md", _markdown(summary))
         print((out / "summary.md").read_text(), end="")
