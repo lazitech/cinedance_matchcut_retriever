@@ -435,7 +435,7 @@ def build_app(engine: QueryEngine | None = None, **engine_kwargs):
             semantic = gr.Slider(-1, 1, value=float(cfg.semantic_weight), step=0.05, label="Semantic preference (prefer different class ← ignore → prefer same class)")
             min_subject = gr.Slider(0, 1, value=float(getattr(cfg, "min_subject_score", 0.5)), step=0.05, label="Minimum subject score")
             language_only = gr.Checkbox(value=bool(cfg.languages), label=language_label)
-            k = gr.Slider(5, 50, value=min(20, max(5, cfg.k)), step=1, label="K")
+            k = gr.Slider(5, 100, value=min(100, max(5, cfg.k)), step=1, label="K (one result per source clip)" if cfg.dedupe == "clip" else "K (one result per shot)")
         with gr.Accordion("Hard-mode limits", open=False):
             with gr.Row():
                 min_scale = gr.Number(value=cfg.min_scale, label="Minimum scale")

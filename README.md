@@ -78,6 +78,14 @@ filtering) and `keep_no_speech` (default `false`). The app's **English-language 
 checkbox toggles the configured languages. The query and self-test CLIs also accept
 `--languages en,fr` (`--languages ""` disables filtering) and `--keep-no-speech`.
 
+## Result merging
+
+Results are sorted by final score and merged so that each source clip appears once (its
+best-scoring shot, keyframe and object); `k = 60` results are returned by default.
+`configs/retrieval.toml` sets `dedupe = "clip"` (or `"shot"` for one result per shot) and `k`;
+the query CLI accepts `--dedupe clip|shot` and `--k`. The self-test always merges per shot,
+because its recall is scored against the source shot.
+
 ## Gradio UI
 
 Queries load SAM and CLIP, so run the UI on the GPU server with both extras installed

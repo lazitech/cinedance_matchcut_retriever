@@ -442,7 +442,7 @@ def rank(library: Library, query: QueryObject, mode: str = "soft", semantic_weig
         raise ValueError("mode must be 'soft' or 'hard'")
     if isinstance(params, dict):
         base = load_retrieval_config()
-        updates = {key: value for key, value in params.items() if key in {"coarse_n", "hard_coarse_n", "workers", "k", "semantic_weight", "coarse_method", "pca_shortlist_factor", "min_subject_score", "languages", "keep_no_speech"}}
+        updates = {key: value for key, value in params.items() if key in {"coarse_n", "hard_coarse_n", "workers", "k", "semantic_weight", "coarse_method", "pca_shortlist_factor", "min_subject_score", "languages", "keep_no_speech", "dedupe"}}
         if isinstance(params.get("hard_limits"), dict):
             updates["hard_limits"] = HardLimits(**params["hard_limits"])
         if isinstance(params.get("soft_params"), dict):
@@ -570,9 +570,11 @@ def rank(library: Library, query: QueryObject, mode: str = "soft", semantic_weig
             clip_lang=library.clip_language.get(clip_id, (None, None))[1] or None,
         ))
     rows.sort(key=lambda item: (-item.final_score, -item.geometric_score, item.object_id))
-    merged: dict[tuple[str, int], Result] = {}
+    # rows are sorted best-first, so the first row per key is the best one.
+    per_clip = config.dedupe == "clip"
+    merged: dict[tuple[str, int] | str, Result] = {}
     for item in rows:
-        key = (item.clip_id, item.shot_no)
+        key = item.clip_id if per_clip else (item.clip_id, item.shot_no)
         if key not in merged:
             merged[key] = item
     results = sorted(merged.values(), key=lambda item: (-item.final_score, -item.geometric_score, item.object_id))[:top_k]

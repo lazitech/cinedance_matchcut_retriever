@@ -280,7 +280,10 @@ def run_selftest(library_root: str | Path, out: str | Path, n: int = 200, seed: 
     records_path = out / (f"records-{shard_index:03d}-of-{shard_count:03d}.jsonl" if shard_count > 1 else "records.jsonl")
     previous_records = _load_records(out)
     config = load_retrieval_config(retrieval_config)
-    config = override_config(config, semantic_weight=float(semantic), workers=workers, coarse_n=coarse_n, hard_coarse_n=hard_coarse_n, coarse_method=coarse_method, pca_shortlist_factor=pca_shortlist_factor, min_subject_score=min_subject_score, k=int(k_max), languages=languages, keep_no_speech=keep_no_speech)
+    config = override_config(config, semantic_weight=float(semantic), workers=workers, coarse_n=coarse_n, hard_coarse_n=hard_coarse_n, coarse_method=coarse_method, pca_shortlist_factor=pca_shortlist_factor, min_subject_score=min_subject_score, k=int(k_max), languages=languages, keep_no_speech=keep_no_speech,
+                             # Recall is scored against the source shot, so merge per shot: with
+                             # per-clip merging a sibling shot of the same clip could hide the hit.
+                             dedupe="shot")
     threshold = float(config.min_subject_score)
     if threshold > 0 and library.subject_status == "valid" and library.subject_score is not None:
         eligible = np.flatnonzero(np.asarray(library.subject_score) >= threshold)

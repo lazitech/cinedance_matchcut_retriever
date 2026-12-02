@@ -330,3 +330,33 @@ def test_hard_axis_margin_tolerates_axis_noise(tmp_path):
     strict = RetrievalConfig(workers=1, hard_coarse_n=20, hard_axis_margin_deg=0.0)
     assert "noisy" not in {result.clip_id for result in rank(lib, query, "hard", params=strict, k=20)}
     assert load_retrieval_config().hard_axis_margin_deg == 10.0
+
+
+def test_dedupe_keeps_only_the_best_result_per_clip(library):
+    lib, query = query_for(library, object_id=3)
+    per_shot = rank(lib, query, "soft", params=RetrievalConfig(workers=1, coarse_n=20, dedupe="shot"), k=20)
+    per_clip = rank(lib, query, "soft", params=RetrievalConfig(workers=1, coarse_n=20), k=20)
+    # The fixture's clip "same" has two shots; per-shot merging keeps both.
+    assert sum(r.clip_id == "same" for r in per_shot) == 2
+    clip_ids = [r.clip_id for r in per_clip]
+    assert len(clip_ids) == len(set(clip_ids)) and "same" in clip_ids
+    best = max((r for r in per_shot if r.clip_id == "same"), key=lambda r: r.final_score)
+    kept = next(r for r in per_clip if r.clip_id == "same")
+    assert (kept.object_id, kept.final_score) == (best.object_id, best.final_score)
+    scores = [r.final_score for r in per_clip]
+    assert scores == sorted(scores, reverse=True)
+    # Dict params accept the switch too.
+    assert sum(r.clip_id == "same" for r in rank(lib, query, "soft", params={"workers": 1, "dedupe": "shot"}, k=20)) == 2
+
+
+def test_dedupe_and_k_config_defaults(tmp_path):
+    from matchcut_retriever.retrieval_config import load_retrieval_config, override_config
+    path = tmp_path / "r.toml"
+    path.write_text("[retrieval]\ncoarse_n = 10\n")
+    config = load_retrieval_config(path)
+    assert config.dedupe == "clip" and config.k == 60
+    assert override_config(config, dedupe="SHOT").dedupe == "shot"
+    shipped = load_retrieval_config()
+    assert shipped.dedupe == "clip" and shipped.k == 60
+    with pytest.raises(ValueError, match="dedupe"):
+        RetrievalConfig(dedupe="frame")

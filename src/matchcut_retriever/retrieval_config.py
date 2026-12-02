@@ -16,7 +16,7 @@ class RetrievalConfig:
     coarse_n: int = 2000
     hard_coarse_n: int = 500
     workers: int = 8
-    k: int = 20
+    k: int = 60
     semantic_weight: float = 0.0
     hard_axis_ecc_threshold: float = 0.8
     # Principal-axis estimates are noisy (several degrees under small edits),
@@ -27,6 +27,8 @@ class RetrievalConfig:
     min_subject_score: float = 0.5
     languages: tuple[str, ...] = ("en",)
     keep_no_speech: bool = False
+    # Result merging: keep only the best object per source clip ("clip") or per shot ("shot").
+    dedupe: str = "clip"
 
     def __post_init__(self):
         method = str(self.coarse_method).lower()
@@ -34,6 +36,10 @@ class RetrievalConfig:
             raise ValueError("coarse_method must be one of auto, exact, pca")
         if int(self.pca_shortlist_factor) < 1:
             raise ValueError("pca_shortlist_factor must be >= 1")
+        dedupe = str(self.dedupe).strip().lower()
+        if dedupe not in {"clip", "shot"}:
+            raise ValueError("dedupe must be one of clip, shot")
+        object.__setattr__(self, "dedupe", dedupe)
         object.__setattr__(self, "coarse_method", method)
         object.__setattr__(self, "pca_shortlist_factor", int(self.pca_shortlist_factor))
         object.__setattr__(self, "min_subject_score", float(self.min_subject_score))
@@ -77,7 +83,7 @@ def load_retrieval_config(path: str | Path | None = None) -> RetrievalConfig:
         coarse_n=max(1, int(values.get("coarse_n", 2000))),
         hard_coarse_n=max(1, int(values.get("hard_coarse_n", 500))),
         workers=max(1, int(values.get("workers", 8))),
-        k=max(1, int(values.get("k", 20))),
+        k=max(1, int(values.get("k", 60))),
         semantic_weight=float(values.get("semantic_weight", 0.0)),
         hard_axis_ecc_threshold=float(values.get("hard_axis_ecc_threshold", 0.8)),
         hard_axis_margin_deg=max(0.0, float(values.get("hard_axis_margin_deg", 10.0))),
@@ -86,6 +92,7 @@ def load_retrieval_config(path: str | Path | None = None) -> RetrievalConfig:
         min_subject_score=float(values.get("min_subject_score", 0.5)),
         languages=values.get("languages", RetrievalConfig.languages),
         keep_no_speech=bool(values.get("keep_no_speech", False)),
+        dedupe=str(values.get("dedupe", "clip")),
     )
 
 
@@ -99,7 +106,7 @@ def override_config(config: RetrievalConfig, **kwargs) -> RetrievalConfig:
         hard = replace(hard, **hard_updates)
     if soft_updates:
         soft = replace(soft, **soft_updates)
-    updates = {name: kwargs[name] for name in ("coarse_n", "hard_coarse_n", "workers", "k", "semantic_weight", "hard_axis_ecc_threshold", "hard_axis_margin_deg", "coarse_method", "pca_shortlist_factor", "min_subject_score", "languages", "keep_no_speech") if kwargs.get(name) is not None}
+    updates = {name: kwargs[name] for name in ("coarse_n", "hard_coarse_n", "workers", "k", "semantic_weight", "hard_axis_ecc_threshold", "hard_axis_margin_deg", "coarse_method", "pca_shortlist_factor", "min_subject_score", "languages", "keep_no_speech", "dedupe") if kwargs.get(name) is not None}
     if "coarse_method" in updates:
         updates["coarse_method"] = str(updates["coarse_method"]).lower()
         if updates["coarse_method"] not in {"auto", "exact", "pca"}:
