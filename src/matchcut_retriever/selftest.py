@@ -317,8 +317,11 @@ def run_selftest(library_root: str | Path, out: str | Path, n: int = 200, seed: 
                 "eligible_pool_fingerprint": pool_fingerprint,
                 "languages": list(config.languages), "keep_no_speech": config.keep_no_speech,
                 "language_filter": language_filter,
+                # The transform-cost normalisers also shape medium/hard scoring, so they
+                # are part of the compatibility context checked on resume and merge.
                 "level_presets": {mode: {**config.level_for(mode).__dict__,
-                                          "limits": config.limits_for(mode).__dict__} for mode in modes}}
+                                          "limits": config.limits_for(mode).__dict__,
+                                          "soft_params": config.soft_params.__dict__} for mode in modes}}
     summary_path = out / "summary.json"
     previous_contexts = previous_records
     previous_summary = _read_summary(summary_path)

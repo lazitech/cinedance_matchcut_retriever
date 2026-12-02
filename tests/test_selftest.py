@@ -403,3 +403,18 @@ def test_summarize_only_rejects_incompatible_level_presets(tmp_path, change):
     with pytest.raises(ValueError, match="match-level presets"):
         main(["--out", str(out), "--summarize-only"])
     assert {path.name: path.read_bytes() for path in out.iterdir() if path.is_file()} == before
+
+
+def test_resume_rejects_changed_transform_cost_normalisers(tmp_path):
+    root = _build(tmp_path / "lib")
+    out = tmp_path / "out"
+    kwargs = dict(n=2, seed=4, mask_source="gt", modes=("soft", "hard"),
+                  k_max=5, device="cpu", workers=1)
+    run_selftest(root, out, **kwargs)
+    shipped = Path(__file__).resolve().parents[1] / "configs" / "retrieval.toml"
+    changed = tmp_path / "retrieval.toml"
+    text = shipped.read_text()
+    assert "translate_norm = 0.25" in text
+    changed.write_text(text.replace("translate_norm = 0.25", "translate_norm = 0.10"))
+    with pytest.raises(ValueError, match="match-level presets"):
+        run_selftest(root, out, retrieval_config=changed, **kwargs)
