@@ -81,7 +81,7 @@ checkbox toggles the configured languages. The query and self-test CLIs also acc
 ## Match levels and query CLI
 
 Candidates are cover-fitted to the query frame before applying the selected similarity transform.
-Use `--mode soft|medium|hard|exact` (default `soft`):
+Use `--mode soft|medium|hard|exact` (default: `default_mode` in `configs/retrieval.toml`, shipped as `exact`; the app preselects the same level):
 
 | Level | Additional transform | Geometric score | Coarse shortlist |
 |---|---|---|---:|

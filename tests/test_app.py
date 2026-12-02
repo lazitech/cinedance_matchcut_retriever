@@ -476,3 +476,35 @@ def test_select_and_candidate_enable_query_mask_download(tmp_path):
     assert len(searched) == 5 and searched[0] and searched[-1]["interactive"] is False
     stale = [dep.fn for dep in app.fns.values() if dep.fn is not None and dep.fn.__name__ == "<lambda>"]
     assert stale and stale[0](image)["interactive"] is False
+
+
+def test_default_mode_is_exact_and_preselected(tmp_path, monkeypatch):
+    import gradio as gr
+    import pytest
+    from matchcut_retriever.retrieval import RankedResults
+    from matchcut_retriever.retrieval_config import load_retrieval_config, override_config, RetrievalConfig
+
+    assert load_retrieval_config().default_mode == "exact"
+    assert RetrievalConfig().default_mode == "exact"
+    with pytest.raises(ValueError, match="default_mode"):
+        RetrievalConfig(default_mode="loose")
+    engine = _engine(tmp_path)
+    received = []
+    monkeypatch.setattr(app_module, "rank", lambda _lib, _q, mode, **kw: received.append(mode) or RankedResults())
+    app = build_app(engine)
+    radio = next(block for block in app.blocks.values() if isinstance(block, gr.Radio) and block.label == "Mode")
+    assert radio.value == "exact"
+    sliders = [block for block in app.blocks.values() if isinstance(block, gr.Slider)
+               and block.label in {"Minimum scale", "Maximum scale", "Max translate (frame width fraction)", "Max rotation (degrees)"}]
+    assert sorted(s.value for s in sliders) == [0.0, 0.0, 1.0, 1.0]
+    assert all(s.interactive is False for s in sliders)
+    image = np.full((80, 100, 3), 128, dtype=np.uint8)
+    mask = np.zeros((80, 100), dtype=bool); mask[40:56, 50:70] = True
+    engine.search(image, mask, semantic=0.0, k=5)
+    assert received[-1] == "exact"
+    # A config preselecting medium unlocks the sliders with medium's preset.
+    from dataclasses import replace
+    engine.config = replace(engine.config, default_mode="medium")
+    app = build_app(engine)
+    sliders = [block for block in app.blocks.values() if isinstance(block, gr.Slider) and block.label == "Maximum scale"]
+    assert sliders[0].value == 1.25 and sliders[0].interactive is True

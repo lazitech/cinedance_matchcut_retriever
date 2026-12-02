@@ -58,6 +58,8 @@ class RetrievalConfig:
     keep_no_speech: bool = False
     # Result merging: keep only the best object per source clip ("clip") or per shot ("shot").
     dedupe: str = "clip"
+    # Match level used when a front end (app radio, query CLI) is not told one.
+    default_mode: str = "exact"
 
     def __post_init__(self):
         explicit = self._hard_limit_overrides
@@ -82,6 +84,10 @@ class RetrievalConfig:
         if dedupe not in {"clip", "shot"}:
             raise ValueError("dedupe must be one of clip, shot")
         object.__setattr__(self, "dedupe", dedupe)
+        default_mode = str(self.default_mode).strip().lower()
+        if default_mode not in MATCH_MODES:
+            raise ValueError("default_mode must be one of " + ", ".join(MATCH_MODES))
+        object.__setattr__(self, "default_mode", default_mode)
         object.__setattr__(self, "coarse_method", method)
         object.__setattr__(self, "pca_shortlist_factor", int(self.pca_shortlist_factor))
         object.__setattr__(self, "min_subject_score", float(self.min_subject_score))
@@ -165,6 +171,7 @@ def load_retrieval_config(path: str | Path | None = None) -> RetrievalConfig:
         languages=values.get("languages", RetrievalConfig.languages),
         keep_no_speech=bool(values.get("keep_no_speech", False)),
         dedupe=str(values.get("dedupe", "clip")),
+        default_mode=str(values.get("default_mode", "exact")),
     )
 
 

@@ -360,3 +360,9 @@ def test_dedupe_and_k_config_defaults(tmp_path):
     assert shipped.dedupe == "clip" and shipped.k == 60
     with pytest.raises(ValueError, match="dedupe"):
         RetrievalConfig(dedupe="frame")
+
+
+def test_query_cli_mode_defaults_to_config():
+    args = build_parser().parse_args(["--image", "x.jpg", "--x", "1", "--y", "2", "--out", "o"])
+    assert args.mode is None
+    assert load_retrieval_config().default_mode == "exact"

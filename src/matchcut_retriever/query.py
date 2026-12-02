@@ -102,7 +102,7 @@ def build_parser():
     parser.add_argument("--prepared", action="store_true")
     parser.add_argument("--mask-index", type=int, default=None)
     parser.add_argument("--mask")
-    parser.add_argument("--mode", choices=MATCH_MODES, default="soft")
+    parser.add_argument("--mode", choices=MATCH_MODES, default=None, help="match level (default: default_mode in the retrieval config)")
     parser.add_argument("--semantic", type=float, default=None)
     parser.add_argument("--min-subject", type=float, default=None, help="minimum library subject saliency score (0 disables)")
     parser.add_argument("--languages", default=None, help="comma-separated spoken languages; empty disables the filter")
@@ -140,7 +140,8 @@ def main(argv=None):
             raise
         paths = None
     config = load_retrieval_config(args.retrieval_config)
-    semantic = config.semantic_weight if args.semantic is None else float(args.semantic)
+    args.mode = args.mode or config.default_mode
+    semantic =config.semantic_weight if args.semantic is None else float(args.semantic)
     if args.no_clip and semantic != 0.0:
         raise ValueError("--no-clip cannot be combined with a non-zero semantic weight")
     if args.prepared:

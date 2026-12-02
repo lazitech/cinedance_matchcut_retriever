@@ -197,7 +197,7 @@ class QueryEngine:
                min_subject=None, language_only=None):
         image = self._array(prepared)
         mask = np.asarray(mask, dtype=bool)
-        mode = (mode or "soft").lower()
+        mode = (mode or self.config.default_mode).lower()
         if mode not in MATCH_MODES:
             raise ValueError("mode must be one of soft, medium, hard, exact")
         weight = self.config.semantic_weight if semantic is None else float(semantic)
@@ -415,6 +415,14 @@ def _ensure_gradio_temp_dir() -> str:
     return str(path)
 
 
+def _limit_slider_values(cfg, mode: str) -> tuple[float, float, float, float]:
+    """Transform-limit slider values shown for a match level (locked ones for soft/exact)."""
+    if mode == "exact":
+        return (1.0, 1.0, 0.0, 0.0)
+    limits = cfg.limits_for(mode if mode in {"medium", "hard"} else "medium")
+    return (limits.min_scale, limits.max_scale, limits.max_translate_frac, limits.max_rot_deg)
+
+
 def build_app(engine: QueryEngine | None = None, **engine_kwargs):
     """Construct the Gradio Blocks application without launching a server."""
     _ensure_gradio_temp_dir()
@@ -435,13 +443,15 @@ def build_app(engine: QueryEngine | None = None, **engine_kwargs):
         query_mask_btn = gr.DownloadButton("Download query mask (PNG, uploaded-image size)", value=None, interactive=False)
         warnings = gr.Markdown()
         with gr.Row():
-            mode = gr.Radio(list(MATCH_MODES), value="soft", label="Mode",
+            mode = gr.Radio(list(MATCH_MODES), value=cfg.default_mode, label="Mode",
                             info="Soft allows any transform; medium and hard progressively limit it; exact matches in place.")
             semantic = gr.Slider(-1, 1, value=float(cfg.semantic_weight), step=0.05, label="Semantic preference (prefer different class ← ignore → prefer same class)")
             min_subject = gr.Slider(0, 1, value=float(getattr(cfg, "min_subject_score", 0.5)), step=0.05, label="Minimum subject score")
             language_only = gr.Checkbox(value=bool(cfg.languages), label=language_label)
             k = gr.Slider(5, 100, value=min(100, max(5, cfg.k)), step=1, label="K (one result per source clip)" if cfg.dedupe == "clip" else "K (one result per shot)")
         initial_limits = cfg.limits_for("medium")
+        initial_active = cfg.default_mode in {"medium", "hard"}
+        initial_values = _limit_slider_values(cfg, cfg.default_mode)
         hard_limits = cfg.limits_for("hard")
         scale_min = min(0.1, initial_limits.min_scale, hard_limits.min_scale, 1.0)
         scale_max = max(2.0, initial_limits.max_scale, hard_limits.max_scale, 1.0,
@@ -451,10 +461,10 @@ def build_app(engine: QueryEngine | None = None, **engine_kwargs):
         rotation_max = max(180.0, initial_limits.max_rot_deg, hard_limits.max_rot_deg)
         with gr.Accordion("Transform limits (medium / hard)", open=False):
             with gr.Row():
-                min_scale = gr.Slider(scale_min, scale_max, value=initial_limits.min_scale, step=0.01, label="Minimum scale", interactive=False)
-                max_scale = gr.Slider(scale_min, scale_max, value=initial_limits.max_scale, step=0.01, label="Maximum scale", interactive=False)
-                max_translate = gr.Slider(0, translate_max, value=initial_limits.max_translate_frac, step=0.01, label="Max translate (frame width fraction)", interactive=False)
-                max_rot = gr.Slider(0, rotation_max, value=initial_limits.max_rot_deg, step=1, label="Max rotation (degrees)", interactive=False)
+                min_scale = gr.Slider(scale_min, scale_max, value=initial_values[0], step=0.01, label="Minimum scale", interactive=initial_active)
+                max_scale = gr.Slider(scale_min, scale_max, value=initial_values[1], step=0.01, label="Maximum scale", interactive=initial_active)
+                max_translate = gr.Slider(0, translate_max, value=initial_values[2], step=0.01, label="Max translate (frame width fraction)", interactive=initial_active)
+                max_rot = gr.Slider(0, rotation_max, value=initial_values[3], step=1, label="Max rotation (degrees)", interactive=initial_active)
         search_btn = gr.Button("Search", variant="primary")
         timings = gr.Markdown()
         gallery = gr.Gallery(label="Results (top: candidate shot, bottom: aligned overlay)", columns=4, height=900, object_fit="contain", show_label=True)
@@ -505,11 +515,7 @@ def build_app(engine: QueryEngine | None = None, **engine_kwargs):
 
         def on_mode_change(mode_value):
             active = mode_value in {"medium", "hard"}
-            if mode_value == "exact":
-                values = (1.0, 1.0, 0.0, 0.0)
-            else:
-                limits = cfg.limits_for(mode_value if active else "medium")
-                values = (limits.min_scale, limits.max_scale, limits.max_translate_frac, limits.max_rot_deg)
+            values = _limit_slider_values(cfg, mode_value)
             return tuple(gr.update(value=value, interactive=active) for value in values)
 
         def do_search(choice, st, mode_value, semantic_value, min_subject_value, k_value, min_s, max_s, trans, rot, language_value=None):

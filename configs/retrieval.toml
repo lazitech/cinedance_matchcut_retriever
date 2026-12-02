@@ -12,6 +12,8 @@ workers = 8
 k = 60
 # Keep only the best result per source clip ("clip") or per shot ("shot").
 dedupe = "clip"
+# Match level preselected in the app and used by the query CLI without --mode.
+default_mode = "exact"
 semantic_weight = 0.0
 min_subject_score = 0.5
 languages = ["en"]
