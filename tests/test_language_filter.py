@@ -1,5 +1,6 @@
 import json
 import logging
+from dataclasses import replace
 
 import numpy as np
 import pandas as pd
@@ -46,18 +47,18 @@ def test_language_label_status_and_cached_mask(tmp_path):
     assert Library.load(root).language_status == "stale"
 
 
-@pytest.mark.parametrize("mode", ["soft", "hard"])
+@pytest.mark.parametrize("mode", ["soft", "medium", "hard", "exact"])
 @pytest.mark.parametrize("coarse_method", ["exact", "pca"])
 def test_language_filter_precedes_shortlist(tmp_path, mode, coarse_method):
-    root = make_library(tmp_path, [("best", 0, "disc"), ("english", 0, "square")])
+    root = make_library(tmp_path, [("best", 0, "disc"), ("english", 0, "square", (80, 120), (60, 40), 11)])
     _labels(root, [("best", "speech", "fr"), ("english", "short", "en")])
     _metadata(root, 2)
     if coarse_method == "pca":
         build_pca(root, dim=2)
     library, query = query_for(root)
-    cfg = RetrievalConfig(workers=1, coarse_n=1, hard_coarse_n=1,
-                          coarse_method=coarse_method, pca_shortlist_factor=1,
-                          min_subject_score=0, languages=("en",))
+    cfg = RetrievalConfig(workers=1, coarse_n=1, coarse_method=coarse_method,
+                          pca_shortlist_factor=1, min_subject_score=0, languages=("en",))
+    cfg = replace(cfg, levels={name: replace(level, coarse_n=1) for name, level in cfg.levels.items()})
     results = rank(library, query, mode, params=cfg, k=1)
     assert results and results[0].clip_id == "english"
     assert results.language_filter.startswith("applied: en")

@@ -12,7 +12,8 @@ from PIL import Image
 from .framing import prepare_image
 from .query import _candidate_preview
 from .retrieval import Library, QueryObject, rank
-from .retrieval_config import load_retrieval_config, override_config
+from .retrieval_config import MATCH_MODES, load_retrieval_config, override_config
+from dataclasses import replace
 
 _LABEL_LOCK = threading.RLock()
 
@@ -84,6 +85,9 @@ def _panel(library, prepared, mask, result):
     return result_panel(library, prepared, mask, result)
 
 def pool_results(out, config=None, library_root=None, retrieval_config=None, k=10, modes=("soft", "hard"), preload=False, seed=0):
+    modes = tuple(str(mode).strip().lower() for mode in modes)
+    if any(mode not in MATCH_MODES for mode in modes):
+        raise ValueError("modes must contain only soft, medium, hard, exact")
     out = Path(out); qman = _read_json(out / "queries.json", {}); queries = qman.get("queries", [])
     if library_root is None:
         from .config import load_paths
@@ -96,21 +100,24 @@ def pool_results(out, config=None, library_root=None, retrieval_config=None, k=1
         excluded = set(q.get("exclude_clips", []))
         for mode in modes:
             started = time.perf_counter()
-            base_coarse = int(rc.hard_coarse_n if mode == "hard" else rc.coarse_n)
+            base_coarse = rc.coarse_n_for(mode)
             coarse_sizes = []
             results = []
             excluded_count = 0
             for factor in (1, 2, 4, 8, 16):
                 coarse_n = min(len(lib.objects), max(1, base_coarse * factor))
-                hard_coarse_n = min(len(lib.objects), max(1, int(rc.hard_coarse_n) * factor))
+                hard_coarse_n = min(len(lib.objects), max(1, int(rc.coarse_n_for("medium")) * factor))
                 coarse_sizes.append({"coarse_n": coarse_n, "hard_coarse_n": hard_coarse_n})
                 params = override_config(rc, coarse_n=coarse_n, hard_coarse_n=hard_coarse_n,
                                          k=max(int(k), len(lib.objects)))
+                if mode in ("hard", "exact"):
+                    levels = {**params.levels, mode: replace(params.levels[mode], coarse_n=coarse_n)}
+                    params = replace(params, levels=levels)
                 results = rank(lib, query, mode, semantic_weight=0.0,
                                k=max(int(k), len(lib.objects)), params=params)
                 eligible = [r for r in results if r.clip_id not in excluded]
                 excluded_count = len(results) - len(eligible)
-                if len(eligible) >= int(k) or (coarse_n >= len(lib.objects) and hard_coarse_n >= len(lib.objects)):
+                if len(eligible) >= int(k) or coarse_n >= len(lib.objects):
                     break
             filtered = eligible[:int(k)]
             rankings[qid][mode] = {"results": [r.to_dict() for r in filtered], "timings": dict(getattr(results, "timings", {})), "elapsed_s": time.perf_counter() - started, "excluded_count": excluded_count, "coarse_sizes": coarse_sizes}

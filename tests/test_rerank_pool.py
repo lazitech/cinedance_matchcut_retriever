@@ -1,4 +1,5 @@
 import math
+from dataclasses import replace
 from types import SimpleNamespace
 
 import numpy as np
@@ -21,12 +22,15 @@ def test_parallel_rerank_matches_serial_and_reuses_pool():
     masks = [_ellipse(90, 160, 80 + rng.uniform(-15, 15), 45 + rng.uniform(-10, 10), rng.uniform(15, 40), rng.uniform(10, 25))
              for _ in range(20)]
     blobs = [rle_encode(m) for m in masks]
-    for mode in ("soft", "hard"):
-        serial = retrieval._rerank(query, blobs, mode, cfg.hard_limits, cfg.soft_params, workers=1)
-        parallel = retrieval._rerank(query, blobs, mode, cfg.hard_limits, cfg.soft_params, workers=2)
+    for mode in ("soft", "medium", "hard", "exact"):
+        limits = cfg.limits_for(mode)
+        params = replace(cfg.soft_params, cost_weight=cfg.level_for(mode).cost_weight)
+        serial = retrieval._rerank(query, blobs, mode, limits, params, workers=1)
+        parallel = retrieval._rerank(query, blobs, mode, limits, params, workers=2)
         assert len(parallel) == len(blobs)
         for a, b in zip(serial, parallel):
             assert math.isclose(a.iou, b.iou) and math.isclose(a.cost, b.cost)
+            assert math.isclose(a.score, b.score) and a.transform == b.transform
             assert a.within_limits == b.within_limits
     pool = retrieval._get_pool(2)
     retrieval._rerank(query, blobs, "soft", cfg.hard_limits, cfg.soft_params, workers=2)

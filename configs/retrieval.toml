@@ -1,8 +1,4 @@
 [retrieval]
-min_scale = 0.8
-max_scale = 1.25
-max_translate_frac = 0.10
-max_rot_deg = 6.0
 allow_rotation = true
 ecc_threshold = 0.3
 cost_weight = 0.1
@@ -10,7 +6,6 @@ scale_norm = 0.25
 translate_norm = 0.25
 rotation_norm_deg = 15.0
 coarse_n = 2000
-hard_coarse_n = 500
 coarse_method = "auto"
 pca_shortlist_factor = 20
 workers = 8
@@ -23,3 +18,24 @@ languages = ["en"]
 keep_no_speech = false
 hard_axis_ecc_threshold = 0.8
 hard_axis_margin_deg = 10.0
+
+[retrieval.levels.medium]
+min_scale = 0.8
+max_scale = 1.25
+max_translate_frac = 0.10
+max_rot_deg = 6.0
+cost_weight = 0.1
+coarse_n = 500
+
+[retrieval.levels.hard]
+min_scale = 0.9
+max_scale = 1.11
+max_translate_frac = 0.05
+max_rot_deg = 3.0
+cost_weight = 0.1
+coarse_n = 1000
+
+[retrieval.levels.exact]
+exact_max_area_ratio = 2.0
+exact_max_centroid_frac = 0.10
+coarse_n = 1000

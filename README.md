@@ -46,7 +46,7 @@ and masks in RAM (about 29 GB, plus PCA projections).
 ### Subject filter
 
 The subject filter uses BiRefNet saliency to keep library objects that are a main subject of their
-frame. It is a hard candidate filter in both soft and hard ranking modes; the query mask is never
+frame. It is a hard candidate filter in all four ranking modes; the query mask is never
 filtered. The default threshold is `min_subject_score = 0.5` (set it to `0` to disable filtering).
 
 Run the GPU saliency pass, then publish the consolidated subject index:
@@ -78,6 +78,36 @@ filtering) and `keep_no_speech` (default `false`). The app's **English-language 
 checkbox toggles the configured languages. The query and self-test CLIs also accept
 `--languages en,fr` (`--languages ""` disables filtering) and `--keep-no-speech`.
 
+## Match levels and query CLI
+
+Candidates are cover-fitted to the query frame before applying the selected similarity transform.
+Use `--mode soft|medium|hard|exact` (default `soft`):
+
+| Level | Additional transform | Geometric score | Coarse shortlist |
+|---|---|---|---:|
+| soft | unrestricted | IoU minus transform cost | 2000 |
+| medium | scale 0.8–1.25, translation ≤ 0.10 frame widths, rotation ≤ 6° | IoU minus transform cost | 500 |
+| hard | scale 0.9–1.11, translation ≤ 0.05 frame widths, rotation ≤ 3° | IoU minus transform cost | 1000 |
+| exact | identity | in-place IoU | 1000 |
+
+Medium and hard prefilter on feasible area and centroid distance, then optimize the penalized
+score inside the limits. Exact prefilters area ratio to 0.5–2.0 and centroid distance to 0.10
+frame widths, then measures in-place IoU. All three use principal-axis exclusion; all levels
+apply subject and language filters. The semantic term is added to the geometric score.
+
+`configs/retrieval.toml` stores presets in `[retrieval.levels.medium]`,
+`[retrieval.levels.hard]`, and `[retrieval.levels.exact]`. Medium and hard set `min_scale`,
+`max_scale`, `max_translate_frac`, `max_rot_deg`, `cost_weight` (default 0.1), and `coarse_n`.
+Exact sets `exact_max_area_ratio`, `exact_max_centroid_frac`, and `coarse_n`. Soft keeps
+`coarse_n` and `soft_params`; legacy `hard_coarse_n` applies to medium. The query CLI flags
+`--min-scale`, `--max-scale`, `--max-translate`, and `--max-rot` override medium or hard limits.
+
+```bash
+PYTHONPATH=src .venv/bin/python -m matchcut_retriever.query --image image.jpg --x 200 --y 150 --mode medium --out outputs/query
+```
+
+The self-test defaults to `--modes soft,medium` and accepts any of the four names.
+
 ## Result merging
 
 Results are sorted by final score and merged so that each source clip appears once (its
@@ -108,13 +138,13 @@ to stop the proxy.
 
 ## Human evaluation
 
-The human-evaluation tool compares the soft and hard ranking modes with a blind Gradio labeling
+The human-evaluation tool compares selected ranking levels with a blind Gradio labeling
 workflow. Write a TOML query spec containing one `[[query]]` entry per subject (image path, click
 coordinates, optional `mask_index`, `group`, `exclude_clips`, and `note`), then run:
 
 ```bash
 .venv/bin/python -m matchcut_retriever.human_eval prepare --spec queries.toml --out outputs/eval --config configs/local.toml --device cpu
-.venv/bin/python -m matchcut_retriever.human_eval pool --out outputs/eval --config configs/local.toml --k 10 --modes soft,hard
+.venv/bin/python -m matchcut_retriever.human_eval pool --out outputs/eval --config configs/local.toml --k 10 --modes soft,medium,hard,exact
 .venv/bin/python -m matchcut_retriever.human_eval annotate --out outputs/eval --config configs/local.toml
 .venv/bin/python -m matchcut_retriever.human_eval report --out outputs/eval --k 10
 ```

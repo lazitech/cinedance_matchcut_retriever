@@ -27,11 +27,11 @@ from .framing import prepare_image
 from .query import _transform_mask
 from .render import render_results
 from .retrieval import Library, QueryObject, rank
-from .retrieval_config import load_retrieval_config, override_config
+from .retrieval_config import MATCH_MODES, load_retrieval_config, override_config
 
 LOGGER = logging.getLogger(__name__)
 _FILTER_CONTEXT_KEYS = ("min_subject_score", "eligible_pool_size", "eligible_pool_fingerprint",
-                        "languages", "keep_no_speech", "language_filter")
+                        "languages", "keep_no_speech", "language_filter", "level_presets")
 
 
 def _write_text_atomic(path: Path, text: str) -> None:
@@ -268,7 +268,7 @@ def _markdown(summary: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def run_selftest(library_root: str | Path, out: str | Path, n: int = 200, seed: int = 0, mask_source: str = "both", modes: Iterable[str] = ("soft", "hard"), k_max: int = 50, semantic: float = 0.0, config_path: str | Path | None = None, retrieval_config: str | Path | None = None, device: str = "cuda:0", workers: int | None = None, coarse_n: int | None = None, hard_coarse_n: int | None = None, coarse_method: str | None = None, pca_shortlist_factor: int | None = None, min_subject_score: float | None = None, preload: bool = False, shard: str | None = None, point_segmenter: Any = None, embedder: Any = None, render_failures: int = 0, languages: str | list[str] | tuple[str, ...] | None = None, keep_no_speech: bool | None = None) -> dict[str, Any]:
+def run_selftest(library_root: str | Path, out: str | Path, n: int = 200, seed: int = 0, mask_source: str = "both", modes: Iterable[str] = ("soft", "medium"), k_max: int = 50, semantic: float = 0.0, config_path: str | Path | None = None, retrieval_config: str | Path | None = None, device: str = "cuda:0", workers: int | None = None, coarse_n: int | None = None, hard_coarse_n: int | None = None, coarse_method: str | None = None, pca_shortlist_factor: int | None = None, min_subject_score: float | None = None, preload: bool = False, shard: str | None = None, point_segmenter: Any = None, embedder: Any = None, render_failures: int = 0, languages: str | list[str] | tuple[str, ...] | None = None, keep_no_speech: bool | None = None) -> dict[str, Any]:
     """Run or resume the self-test and write summary.json/summary.md."""
     root, out = Path(library_root), Path(out)
     out.mkdir(parents=True, exist_ok=True)
@@ -284,6 +284,9 @@ def run_selftest(library_root: str | Path, out: str | Path, n: int = 200, seed: 
                              # Recall is scored against the source shot, so merge per shot: with
                              # per-clip merging a sibling shot of the same clip could hide the hit.
                              dedupe="shot")
+    modes = [str(m).strip().lower() for m in modes if str(m).strip()]
+    if any(mode not in MATCH_MODES for mode in modes):
+        raise ValueError("modes must contain only soft, medium, hard, exact")
     threshold = float(config.min_subject_score)
     if threshold > 0 and library.subject_status == "valid" and library.subject_score is not None:
         eligible = np.flatnonzero(np.asarray(library.subject_score) >= threshold)
@@ -301,7 +304,9 @@ def run_selftest(library_root: str | Path, out: str | Path, n: int = 200, seed: 
     settings = {"min_subject_score": threshold, "eligible_pool_size": int(len(eligible)),
                 "eligible_pool_fingerprint": pool_fingerprint,
                 "languages": list(config.languages), "keep_no_speech": config.keep_no_speech,
-                "language_filter": language_filter}
+                "language_filter": language_filter,
+                "level_presets": {mode: {**config.level_for(mode).__dict__,
+                                          "limits": config.limits_for(mode).__dict__} for mode in modes}}
     summary_path = out / "summary.json"
     previous_contexts = previous_records
     previous_summary = _read_summary(summary_path)
@@ -318,9 +323,6 @@ def run_selftest(library_root: str | Path, out: str | Path, n: int = 200, seed: 
         if mismatch:
             raise ValueError("Cannot resume self-test: existing records do not match current filter settings or sampled objects; choose a new output directory")
     existing = {int(r["sample_index"]) for r in previous_records}
-    modes = [str(m).strip().lower() for m in modes if str(m).strip()]
-    if any(mode not in {"soft", "hard"} for mode in modes):
-        raise ValueError("modes must contain only soft and hard")
     if mask_source not in {"sam", "gt", "both"}:
         raise ValueError("mask_source must be sam, gt, or both")
     sources = [mask_source] if mask_source in {"gt", "sam"} else ["gt", "sam"]
@@ -401,7 +403,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Measure Recall@K of the match-cut query pipeline")
     parser.add_argument("--config"); parser.add_argument("--retrieval-config"); parser.add_argument("--library-root")
     parser.add_argument("--out", required=True); parser.add_argument("--n", type=int, default=200); parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--mask-source", choices=("sam", "gt", "both"), default="both"); parser.add_argument("--modes", default="soft,hard"); parser.add_argument("--k-max", type=int, default=50)
+    parser.add_argument("--mask-source", choices=("sam", "gt", "both"), default="both"); parser.add_argument("--modes", default="soft,medium"); parser.add_argument("--k-max", type=int, default=50)
     parser.add_argument("--semantic", type=float, default=0.0); parser.add_argument("--min-subject", type=float, default=None); parser.add_argument("--device", default="cuda:0"); parser.add_argument("--workers", type=int); parser.add_argument("--coarse-n", type=int); parser.add_argument("--hard-coarse-n", type=int); parser.add_argument("--coarse-method", choices=("auto", "exact", "pca")); parser.add_argument("--pca-shortlist-factor", type=int)
     parser.add_argument("--languages", default=None, help="comma-separated spoken languages; empty disables the filter"); parser.add_argument("--keep-no-speech", action="store_true", default=None)
     parser.add_argument("--preload", action="store_true", help="load shape fingerprints and masks into RAM"); parser.add_argument("--shard"); parser.add_argument("--summarize-only", action="store_true"); parser.add_argument("--render-failures", type=int, default=0)

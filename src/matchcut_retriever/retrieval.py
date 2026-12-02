@@ -22,7 +22,7 @@ from .memory import disable_transparent_hugepages
 from .parquet_io import read_parquet_buffered
 from .library import _pca_status, pca_files
 from .language_filter import read_clip_languages, passing_clip_ids
-from .retrieval_config import RetrievalConfig, load_retrieval_config
+from .retrieval_config import MATCH_MODES, RetrievalConfig, load_retrieval_config, override_config
 from .shape import (
     FINGERPRINT_DIM,
     FINGERPRINT_VERSION,
@@ -30,6 +30,8 @@ from .shape import (
     MatchResult,
     Similarity,
     SoftParams,
+    exact_match,
+    exact_prefilter,
     hard_match,
     hard_prefilter,
     object_geometry,
@@ -339,11 +341,18 @@ class Library:
 def _match_chunk(args):
     """Decode RLE candidate masks and match each against the query mask."""
     query_mask, blobs, mode, hard_limits, soft_params = args
+    if mode not in MATCH_MODES:
+        raise ValueError("mode must be one of soft, medium, hard, exact")
     results = []
     for blob in blobs:
         candidate = rle_decode(blob)
-        results.append(hard_match(query_mask, candidate, hard_limits) if mode == "hard"
-                       else soft_match(query_mask, candidate, soft_params))
+        if mode in ("medium", "hard"):
+            match = hard_match(query_mask, candidate, hard_limits, soft_params)
+        elif mode == "exact":
+            match = exact_match(query_mask, candidate)
+        else:
+            match = soft_match(query_mask, candidate, soft_params)
+        results.append(match)
     return results
 
 
@@ -376,6 +385,8 @@ def _reset_pool(pool: ProcessPoolExecutor) -> None:
 
 def _rerank(query_mask, candidate_blobs, mode, limits, soft_params, workers):
     """Match RLE-encoded candidates in input order, in parallel when worthwhile."""
+    if mode not in MATCH_MODES:
+        raise ValueError("mode must be one of soft, medium, hard, exact")
     blobs = list(candidate_blobs)
     workers = int(workers)
     if workers <= 1 or len(blobs) < 8:
@@ -435,22 +446,36 @@ def _top_cosine_ids(ids: np.ndarray, scores: np.ndarray, limit: int) -> np.ndarr
 
 
 def rank(library: Library, query: QueryObject, mode: str = "soft", semantic_weight: float | None = None,
-         k: int | None = None, params: RetrievalConfig | HardLimits | SoftParams | None = None) -> RankedResults:
+         k: int | None = None, params: RetrievalConfig | HardLimits | SoftParams | dict | None = None) -> RankedResults:
     """Rank library objects by shape, optional semantic similarity, and merge per shot."""
     mode = str(mode).lower()
-    if mode not in {"soft", "hard"}:
-        raise ValueError("mode must be 'soft' or 'hard'")
+    if mode not in MATCH_MODES:
+        raise ValueError("mode must be one of soft, medium, hard, exact")
     if isinstance(params, dict):
         base = load_retrieval_config()
         updates = {key: value for key, value in params.items() if key in {"coarse_n", "hard_coarse_n", "workers", "k", "semantic_weight", "coarse_method", "pca_shortlist_factor", "min_subject_score", "languages", "keep_no_speech", "dedupe"}}
         if isinstance(params.get("hard_limits"), dict):
-            updates["hard_limits"] = HardLimits(**params["hard_limits"])
+            base = override_config(base, **params["hard_limits"])
+        elif isinstance(params.get("hard_limits"), HardLimits):
+            base = override_config(base, **asdict(params["hard_limits"]))
+        if "levels" in params:
+            from .retrieval_config import LevelPreset
+            levels = dict(base.levels)
+            for name, values in params["levels"].items():
+                if name not in ("medium", "hard", "exact"):
+                    raise ValueError("level presets must be medium, hard, exact")
+                levels[name] = replace(levels[name], **values) if isinstance(values, dict) else values
+                if not isinstance(levels[name], LevelPreset):
+                    raise TypeError("level presets must be LevelPreset or dict")
+            updates["levels"] = levels
         if isinstance(params.get("soft_params"), dict):
             updates["soft_params"] = SoftParams(**params["soft_params"])
         if "coarse_method" in updates:
             updates["coarse_method"] = str(updates["coarse_method"]).lower()
         if "pca_shortlist_factor" in updates:
             updates["pca_shortlist_factor"] = int(updates["pca_shortlist_factor"])
+        if "hard_coarse_n" in updates:
+            base = override_config(base, hard_coarse_n=updates.pop("hard_coarse_n"))
         config = replace(base, **updates)
         if config.coarse_method not in {"auto", "exact", "pca"}:
             raise ValueError("coarse_method must be one of auto, exact, pca")
@@ -458,8 +483,11 @@ def rank(library: Library, query: QueryObject, mode: str = "soft", semantic_weig
             raise ValueError("pca_shortlist_factor must be >= 1")
     else:
         config = params if isinstance(params, RetrievalConfig) else load_retrieval_config()
-    limits = params if isinstance(params, HardLimits) else config.hard_limits
+    limits = params if isinstance(params, HardLimits) and mode in ("medium", "hard") else config.limits_for(mode)
     soft_params = params if isinstance(params, SoftParams) else config.soft_params
+    level = config.level_for(mode)
+    if mode in ("medium", "hard"):
+        soft_params = replace(soft_params, cost_weight=level.cost_weight)
     weight = config.semantic_weight if semantic_weight is None else float(semantic_weight)
     if weight != 0 and query.clip_vector is None:
         raise ValueError("semantic ranking requires query.clip_vector when semantic_weight is non-zero")
@@ -476,9 +504,14 @@ def rank(library: Library, query: QueryObject, mode: str = "soft", semantic_weig
         else:
             subject_filter = f"unavailable: {library.subject_status_reason or library.subject_status}"
             LOGGER.warning("subject filter unavailable; proceeding without filtering: %s", subject_filter)
-    if mode == "hard":
+    coarse_n = config.coarse_n_for(mode)
+    if mode != "soft":
         pre_start = time.perf_counter()
-        feasible = hard_prefilter(query.geometry, library.geometry_arrays(), limits)
+        if mode == "exact":
+            feasible = exact_prefilter(query.geometry, library.geometry_arrays(),
+                                       level.exact_max_area_ratio, level.exact_max_centroid_frac)
+        else:
+            feasible = hard_prefilter(query.geometry, library.geometry_arrays(), limits)
         # hard_prefilter is deliberately conservative about geometry. For
         # clearly elongated objects, principal-axis rotation is also a useful
         # hard exclusion; near-circular objects skip this check because their
@@ -494,11 +527,9 @@ def rank(library: Library, query: QueryObject, mode: str = "soft", semantic_weig
             feasible &= ~((q_ecc > axis_threshold) & (c_ecc > axis_threshold) & (delta > math.radians(limits.max_rot_deg + config.hard_axis_margin_deg) + 1e-9))
         survivor_ids = np.flatnonzero(feasible)
         prefilter_time = time.perf_counter() - pre_start
-        coarse_n = config.hard_coarse_n
     else:
         survivor_ids = np.arange(len(library.objects), dtype=np.int64)
         prefilter_time = 0.0
-        coarse_n = config.coarse_n
     if subject_filter == "applied":
         survivor_ids = survivor_ids[np.asarray(library.subject_score[survivor_ids]) >= subject_threshold]
     if config.languages and library.language_status == "valid":
@@ -549,7 +580,7 @@ def rank(library: Library, query: QueryObject, mode: str = "soft", semantic_weig
         clip_cos = None
         if query.clip_vector is not None:
             clip_cos = float(np.asarray(query.clip_vector, dtype=np.float32) @ np.asarray(library.clip_emb[int(object_id)], dtype=np.float32))
-        geometric = float(match.score if mode == "soft" else match.iou)
+        geometric = float(match.score)
         final = geometric + weight * clip_cos if clip_cos is not None else geometric
         transform = match.transform
         shot = library.shot(clip_id, shot_no)

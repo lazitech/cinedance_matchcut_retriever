@@ -171,6 +171,72 @@ def test_language_checkbox_reaches_rank(tmp_path, monkeypatch):
     assert received == [("en",), (), ("fr", "de"), (), ("en",), ()]
 
 
+def test_mode_changes_update_limits_and_search_passes_overrides(tmp_path, monkeypatch):
+    import pytest
+    from matchcut_retriever.retrieval import RankedResults
+
+    pytest.importorskip("gradio")
+    engine = _engine(tmp_path)
+    received = []
+    def fake_rank(_library, _query, mode, **kwargs):
+        received.append((mode, kwargs["params"]))
+        return RankedResults()
+    monkeypatch.setattr(app_module, "rank", fake_rank)
+    app = build_app(engine)
+    handlers = {dep.fn.__name__: dep.fn for dep in app.fns.values() if dep.fn is not None}
+    change = handlers["on_mode_change"]
+    for mode, expected, interactive in (
+        ("medium", (0.8, 1.25, 0.1, 6), True),
+        ("hard", (0.9, 1.11, 0.05, 3), True),
+        ("exact", (1, 1, 0, 0), False),
+        ("soft", (0.8, 1.25, 0.1, 6), False),
+    ):
+        updates = change(mode)
+        assert tuple(update["value"] for update in updates) == expected
+        assert all(update["interactive"] is interactive for update in updates)
+    image = np.full((80, 100, 3), 128, dtype=np.uint8)
+    mask = np.zeros((80, 100), dtype=bool); mask[40:56, 50:70] = True
+    state = {"prepared": image, "items": [{"mask": mask}]}
+    for selected in ("medium", "hard"):
+        handlers["do_search"]("0: item", state, selected, 0.0, 0.0, 5, 0.92, 1.08, 0.04, 2.0, True)
+        mode, params = received[-1]
+        assert mode == selected
+        limits = params.limits_for(mode)
+        assert (limits.min_scale, limits.max_scale, limits.max_translate_frac, limits.max_rot_deg) == (0.92, 1.08, 0.04, 2.0)
+    # Disabled slider values must not alter existing explicit configuration.
+    from matchcut_retriever.retrieval_config import override_config
+    engine.config = override_config(engine.config, min_scale=0.7, max_rot_deg=9)
+    for selected in ("soft", "exact"):
+        handlers["do_search"]("0: item", state, selected, 0.0, 0.0, 5, 0.92, 1.08, 0.04, 2.0, True)
+        mode, params = received[-1]
+        assert mode == selected
+        assert params._hard_limit_overrides == engine.config._hard_limit_overrides
+        assert params.limits_for(mode) == engine.config.limits_for(mode)
+    with pytest.raises(ValueError, match="soft, medium, hard, exact"):
+        engine.search(image, mask, mode="invalid")
+
+
+def test_slider_ranges_include_configured_presets(tmp_path):
+    import pytest
+    from dataclasses import replace
+
+    pytest.importorskip("gradio")
+    engine = _engine(tmp_path)
+    levels = dict(engine.config.levels)
+    levels["hard"] = replace(levels["hard"], min_scale=0.05, max_scale=2.5,
+                             max_translate_frac=1.5, max_rot_deg=200.0)
+    engine.config = replace(engine.config, levels=levels)
+    app = build_app(engine)
+    sliders = {component.label: component for component in app.blocks.values()
+               if component.__class__.__name__ == "Slider"}
+    for label, value in (("Minimum scale", 0.05), ("Maximum scale", 2.5),
+                         ("Max translate (frame width fraction)", 1.5),
+                         ("Max rotation (degrees)", 200.0)):
+        assert sliders[label].minimum <= value <= sliders[label].maximum
+    change = next(dep.fn for dep in app.fns.values() if dep.fn is not None and dep.fn.__name__ == "on_mode_change")
+    assert tuple(update["value"] for update in change("hard")) == (0.05, 2.5, 1.5, 200.0)
+
+
 def test_main_configures_and_launches_app(monkeypatch, tmp_path):
     calls = {}
     # main() points Gradio's temp dir at the library; setenv lets monkeypatch restore it.

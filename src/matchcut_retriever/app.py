@@ -16,7 +16,7 @@ from .config import load_paths
 from .framing import prepare_image
 from .query import query_warnings
 from .retrieval import Library, QueryObject, rank
-from .retrieval_config import load_retrieval_config, override_config
+from .retrieval_config import MATCH_MODES, load_retrieval_config, override_config
 
 
 def cut_shot_clip(source, start_s: float, end_s: float, target, error_out=None) -> bool:
@@ -198,18 +198,22 @@ class QueryEngine:
         image = self._array(prepared)
         mask = np.asarray(mask, dtype=bool)
         mode = (mode or "soft").lower()
+        if mode not in MATCH_MODES:
+            raise ValueError("mode must be one of soft, medium, hard, exact")
         weight = self.config.semantic_weight if semantic is None else float(semantic)
         clip_vector = self._clip_vector(image, mask) if weight != 0 else None
         languages = None if language_only is None else ((self.config.languages or ("en",)) if language_only else ())
-        params = override_config(self.config, min_scale=min_scale, max_scale=max_scale,
-                                 max_translate_frac=max_translate, max_rot_deg=max_rot,
+        limits = (dict(min_scale=min_scale, max_scale=max_scale,
+                       max_translate_frac=max_translate, max_rot_deg=max_rot)
+                  if mode in {"medium", "hard"} else {})
+        params = override_config(self.config, **limits,
                                  k=k, semantic_weight=weight,
                                  min_subject_score=min_subject, languages=languages)
         query = QueryObject.from_mask(image, mask, clip_vector)
         with self._lock:
             results = rank(self.library, query, mode, semantic_weight=weight,
                            k=params.k, params=params)
-        warnings = query_warnings(mask, mode, params.hard_limits, len(results))
+        warnings = query_warnings(mask, mode, params.limits_for(mode), len(results))
         return results, dict(getattr(results, "timings", {})), warnings
 
     @property
@@ -431,17 +435,26 @@ def build_app(engine: QueryEngine | None = None, **engine_kwargs):
         query_mask_btn = gr.DownloadButton("Download query mask (PNG, uploaded-image size)", value=None, interactive=False)
         warnings = gr.Markdown()
         with gr.Row():
-            mode = gr.Radio(["soft", "hard"], value="soft", label="Mode")
+            mode = gr.Radio(list(MATCH_MODES), value="soft", label="Mode",
+                            info="Soft allows any transform; medium and hard progressively limit it; exact matches in place.")
             semantic = gr.Slider(-1, 1, value=float(cfg.semantic_weight), step=0.05, label="Semantic preference (prefer different class ← ignore → prefer same class)")
             min_subject = gr.Slider(0, 1, value=float(getattr(cfg, "min_subject_score", 0.5)), step=0.05, label="Minimum subject score")
             language_only = gr.Checkbox(value=bool(cfg.languages), label=language_label)
             k = gr.Slider(5, 100, value=min(100, max(5, cfg.k)), step=1, label="K (one result per source clip)" if cfg.dedupe == "clip" else "K (one result per shot)")
-        with gr.Accordion("Hard-mode limits", open=False):
+        initial_limits = cfg.limits_for("medium")
+        hard_limits = cfg.limits_for("hard")
+        scale_min = min(0.1, initial_limits.min_scale, hard_limits.min_scale, 1.0)
+        scale_max = max(2.0, initial_limits.max_scale, hard_limits.max_scale, 1.0,
+                        initial_limits.min_scale, hard_limits.min_scale)
+        scale_min = min(scale_min, initial_limits.max_scale, hard_limits.max_scale)
+        translate_max = max(1.0, initial_limits.max_translate_frac, hard_limits.max_translate_frac)
+        rotation_max = max(180.0, initial_limits.max_rot_deg, hard_limits.max_rot_deg)
+        with gr.Accordion("Transform limits (medium / hard)", open=False):
             with gr.Row():
-                min_scale = gr.Number(value=cfg.min_scale, label="Minimum scale")
-                max_scale = gr.Number(value=cfg.max_scale, label="Maximum scale")
-                max_translate = gr.Number(value=cfg.max_translate_frac, label="Max translate (frame width fraction)")
-                max_rot = gr.Number(value=cfg.max_rot_deg, label="Max rotation (degrees)")
+                min_scale = gr.Slider(scale_min, scale_max, value=initial_limits.min_scale, step=0.01, label="Minimum scale", interactive=False)
+                max_scale = gr.Slider(scale_min, scale_max, value=initial_limits.max_scale, step=0.01, label="Maximum scale", interactive=False)
+                max_translate = gr.Slider(0, translate_max, value=initial_limits.max_translate_frac, step=0.01, label="Max translate (frame width fraction)", interactive=False)
+                max_rot = gr.Slider(0, rotation_max, value=initial_limits.max_rot_deg, step=1, label="Max rotation (degrees)", interactive=False)
         search_btn = gr.Button("Search", variant="primary")
         timings = gr.Markdown()
         gallery = gr.Gallery(label="Results (top: candidate shot, bottom: aligned overlay)", columns=4, height=900, object_fit="contain", show_label=True)
@@ -489,6 +502,15 @@ def build_app(engine: QueryEngine | None = None, **engine_kwargs):
             item = st["items"][idx]
             from .render import _outline
             return _outline(st["prepared"], item["mask"], (255, 70, 40)), st, query_mask_download(st, idx)
+
+        def on_mode_change(mode_value):
+            active = mode_value in {"medium", "hard"}
+            if mode_value == "exact":
+                values = (1.0, 1.0, 0.0, 0.0)
+            else:
+                limits = cfg.limits_for(mode_value if active else "medium")
+                values = (limits.min_scale, limits.max_scale, limits.max_translate_frac, limits.max_rot_deg)
+            return tuple(gr.update(value=value, interactive=active) for value in values)
 
         def do_search(choice, st, mode_value, semantic_value, min_subject_value, k_value, min_s, max_s, trans, rot, language_value=None):
             if not st or st.get("prepared") is None or not choice:
@@ -557,6 +579,7 @@ def build_app(engine: QueryEngine | None = None, **engine_kwargs):
         # pixel index before the longer SAM call is queued.
         image.select(on_select, [image], [prepared_view, candidates, warnings, state, query_mask_btn], queue=False)
         candidates.change(on_candidate, [candidates, state], [prepared_view, state, query_mask_btn])
+        mode.change(on_mode_change, [mode], [min_scale, max_scale, max_translate, max_rot], queue=False)
         search_btn.click(do_search, [candidates, state, mode, semantic, min_subject, k, min_scale, max_scale, max_translate, max_rot, language_only], [gallery, timings, breakdown, result_state, result_mask_btn])
         # A new upload invalidates the query mask exported for the previous image.
         image.change(lambda _img: no_download, [image], [query_mask_btn], queue=False)

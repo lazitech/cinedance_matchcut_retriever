@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 
 import cv2
 import numpy as np
@@ -148,10 +149,10 @@ def test_library_subject_statuses(tmp_path):
     assert Library.load(root).subject_status == "stale"
 
 
-@pytest.mark.parametrize("mode", ["soft", "hard"])
+@pytest.mark.parametrize("mode", ["soft", "medium", "hard", "exact"])
 @pytest.mark.parametrize("coarse_method", ["exact", "pca"])
 def test_rank_subject_filter_before_shortlist(tmp_path, mode, coarse_method):
-    root = make_library(tmp_path / f"{mode}-{coarse_method}", [("bad", 0, "disc"), ("good", 0, "square")])
+    root = make_library(tmp_path / f"{mode}-{coarse_method}", [("bad", 0, "disc"), ("good", 0, "square", (80, 120), (60, 40), 11)])
     meta_path = root / "index/meta.json"; meta = json.loads(meta_path.read_text())
     meta.update(generation="g", clips=["bad", "good"], bytes={
         "objects.parquet": (root / "objects.parquet").stat().st_size,
@@ -165,10 +166,11 @@ def test_rank_subject_filter_before_shortlist(tmp_path, mode, coarse_method):
     if coarse_method == "pca":
         build_pca(root, dim=2)
     lib, query = query_for(root, 0)
-    cfg = RetrievalConfig(workers=1, coarse_n=1, hard_coarse_n=1, coarse_method=coarse_method, min_subject_score=0.5)
+    cfg = RetrievalConfig(workers=1, coarse_n=1, coarse_method=coarse_method, pca_shortlist_factor=1, min_subject_score=0.5)
+    cfg = replace(cfg, levels={name: replace(level, coarse_n=1) for name, level in cfg.levels.items()})
     results = rank(lib, query, mode, params=cfg, k=1)
     assert results and results[0].object_id == 1 and results.subject_filter == "applied"
-    off = rank(lib, query, mode, params=RetrievalConfig(workers=1, coarse_n=1, hard_coarse_n=1, coarse_method=coarse_method, min_subject_score=0), k=1)
+    off = rank(lib, query, mode, params=replace(cfg, min_subject_score=0), k=1)
     assert off and off[0].object_id == 0
     assert off[0].to_dict()["subject_score"] == pytest.approx(0.1, abs=0.01)
 

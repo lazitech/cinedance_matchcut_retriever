@@ -460,8 +460,11 @@ def _warp_candidate_canvas(
     )
 
 
-def hard_match(q_mask, c_mask, limits=HardLimits()) -> MatchResult:
-    """Find best in-limit query-canvas IoU and report closed-form feasibility.
+def hard_match(q_mask, c_mask, limits=HardLimits(), params=SoftParams(cost_weight=0.0)) -> MatchResult:
+    """Search in-limit IoU minus transform cost; report closed-form feasibility.
+
+    A zero cost weight retains the original raw-IoU search, including ties.
+    Both correlation hypotheses and local refinement use the penalised objective.
 
     The returned transform is always projected into ``limits``. The
     ``within_limits`` flag refers to the unconstrained centroid/area/axis
@@ -471,6 +474,8 @@ def hard_match(q_mask, c_mask, limits=HardLimits()) -> MatchResult:
     """
 
     query_height, query_width = q_mask.shape
+    frame_wh = (query_width, query_height)
+    cost_weight = params.cost_weight
     maximum_translation = limits.max_translate_frac * query_width
     maximum_rotation = math.radians(limits.max_rot_deg)
     unrestricted, cover_fit = _closed(q_mask, c_mask, SoftParams())
@@ -541,12 +546,22 @@ def hard_match(q_mask, c_mask, limits=HardLimits()) -> MatchResult:
                 where=denominator > 0,
             )
             ious[~disc] = -1.0
-            keep = min(3, ious.size)
-            flat_indices = np.argpartition(ious.ravel(), -keep)[-keep:]
+            # Penalise every translation before selecting hypotheses, so a
+            # smaller transform can seed refinement even with slightly lower IoU.
+            scores = ious
+            if cost_weight != 0.0:
+                costs = (
+                    _cost(zero_translation, frame_wh, params)
+                    + np.hypot(xx, yy) / (coarse_scale * (params.translate_norm * query_width + 1e-9))
+                )
+                scores = ious - cost_weight * costs
+                scores[~disc] = -np.inf
+            keep = min(3, scores.size)
+            flat_indices = np.argpartition(scores.ravel(), -keep)[-keep:]
             for index in flat_indices:
                 row, column = np.unravel_index(index, ious.shape)
-                score = float(ious[row, column])
-                if score < 0.0:
+                score = float(scores[row, column])
+                if not disc[row, column] or (cost_weight == 0.0 and score < 0.0):
                     continue
                 coarse_hypotheses.append(
                     (
@@ -561,7 +576,7 @@ def hard_match(q_mask, c_mask, limits=HardLimits()) -> MatchResult:
 
     coarse_hypotheses.sort(key=lambda item: item[0], reverse=True)
     # Refine the best three correlation hypotheses at the normal 160px raster.
-    best_iou = -1.0
+    best_score = -math.inf
     best_transform = projected
     log_step = (
         math.log(limits.max_scale / limits.min_scale) / 6.0
@@ -586,6 +601,10 @@ def hard_match(q_mask, c_mask, limits=HardLimits()) -> MatchResult:
     )
     translation_step = 1.0 / coarse_scale
     seeds = [item[1] for item in coarse_hypotheses[:3]] or [projected]
+    if cost_weight != 0.0:
+        # Identity provides an explicit low-cost basin; projected centroid
+        # alignment provides the closed-form high-overlap basin.
+        seeds.extend((projected, _clip_transform(Similarity(), limits, query_width)))
     for seed in seeds:
         current = _clip_transform(seed, limits, query_width)
         current_iou = _iou_from_small(
@@ -593,6 +612,7 @@ def hard_match(q_mask, c_mask, limits=HardLimits()) -> MatchResult:
             refine_scale, refine_output, (query_width, query_height),
             (c_mask.shape[1], c_mask.shape[0]),
         )
+        current_score = current_iou - cost_weight * _cost(current, frame_wh, params)
         evaluations = 1
         scale_step = scale_factor
         local_angle_step = angle_step
@@ -610,7 +630,7 @@ def hard_match(q_mask, c_mask, limits=HardLimits()) -> MatchResult:
                 Similarity(current.scale, current.angle, current.tx, current.ty - local_translation_step),
             )
             best_move = current
-            best_move_iou = current_iou
+            best_move_score = current_score
             for move in moves:
                 if evaluations >= 80:
                     break
@@ -621,34 +641,61 @@ def hard_match(q_mask, c_mask, limits=HardLimits()) -> MatchResult:
                     (c_mask.shape[1], c_mask.shape[0]),
                 )
                 evaluations += 1
-                if iou > best_move_iou:
+                score = iou - cost_weight * _cost(candidate, frame_wh, params)
+                if score > best_move_score:
                     best_move = candidate
-                    best_move_iou = iou
-            if best_move_iou > current_iou:
+                    best_move_score = score
+            if best_move_score > current_score:
                 current = best_move
-                current_iou = best_move_iou
-                if current_iou > best_iou:
-                    best_iou = current_iou
+                current_score = best_move_score
+                if current_score > best_score:
+                    best_score = current_score
                     best_transform = current
             else:
                 scale_step = math.sqrt(scale_step)
                 local_angle_step *= 0.5
                 local_translation_step *= 0.5
                 halvings += 1
-        if current_iou > best_iou:
-            best_iou = current_iou
+        if current_score > best_score:
+            best_score = current_score
             best_transform = current
     # The cached raster drives the search, but the public score uses the same
     # full-candidate 160px path as soft matching.
     best_iou = _warp_iou(q_mask, c_mask, best_transform, cover_fit)
     projected_iou = _warp_iou(q_mask, c_mask, projected, cover_fit)
-    if projected_iou > best_iou:
+    if projected_iou - cost_weight * _cost(projected, frame_wh, params) > best_iou - cost_weight * _cost(best_transform, frame_wh, params):
         best_iou = projected_iou
         best_transform = projected
+    cost = _cost(best_transform, frame_wh, params)
     return MatchResult(
-        iou=float(best_iou),
-        cost=_cost(best_transform, (query_width, q_mask.shape[0])),
-        score=float(best_iou), transform=best_transform, within_limits=within_limits,
+        iou=float(best_iou), cost=cost,
+        score=float(best_iou - cost_weight * cost),
+        transform=best_transform, within_limits=within_limits,
+    )
+
+
+def exact_match(q_mask, c_mask) -> MatchResult:
+    """Measure identity-after-cover-fit IoU on the hard refinement raster."""
+    cover_fit = cover_fit_matrix(
+        (c_mask.shape[1], c_mask.shape[0]), (q_mask.shape[1], q_mask.shape[0])
+    )
+    identity = Similarity()
+    iou = _warp_iou(q_mask, c_mask, identity, cover_fit, long_side=160)
+    return MatchResult(iou=iou, cost=0.0, score=iou, transform=identity, within_limits=True)
+
+
+def exact_prefilter(q_geom: ObjectGeometry, cand: dict[str, np.ndarray],
+                    max_area_ratio=2.0, max_centroid_frac=0.10) -> np.ndarray:
+    """Filter cover-fitted area ratio and centroid distance without a search."""
+    frame_w = np.asarray(cand["frame_w"], dtype=float)
+    frame_h = np.asarray(cand["frame_h"], dtype=float)
+    cover_scale = np.maximum(q_geom.frame_w / frame_w, q_geom.frame_h / frame_h)
+    ratio = np.asarray(cand["area"], dtype=float) * cover_scale ** 2 / q_geom.area
+    cx = cover_scale * np.asarray(cand["cx"]) + (q_geom.frame_w - cover_scale * frame_w) / 2.0
+    cy = cover_scale * np.asarray(cand["cy"]) + (q_geom.frame_h - cover_scale * frame_h) / 2.0
+    return (
+        (ratio >= 1.0 / max_area_ratio) & (ratio <= max_area_ratio)
+        & (np.hypot(cx - q_geom.cx, cy - q_geom.cy) <= max_centroid_frac * q_geom.frame_w + 1e-9)
     )
 
 
@@ -716,5 +763,5 @@ __all__ = [
     "ObjectGeometry", "FINGERPRINT_SIZE", "FINGERPRINT_DIM", "FINGERPRINT_RADIAL_POWER", "FINGERPRINT_VERSION",
     "MIN_AREA_FRAC", "MAX_AREA_FRAC", "shape_fingerprint", "fingerprint_matrix",
     "object_geometry", "Similarity", "cover_fit_matrix", "HardLimits", "SoftParams",
-    "MatchResult", "soft_match", "hard_match", "hard_prefilter",
+    "MatchResult", "soft_match", "hard_match", "hard_prefilter", "exact_match", "exact_prefilter",
 ]

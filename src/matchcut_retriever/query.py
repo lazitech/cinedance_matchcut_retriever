@@ -14,7 +14,7 @@ from PIL import Image, ImageDraw, ImageFont
 from .config import load_paths
 from .render import render_results
 from .retrieval import Library, QueryObject, rank
-from .retrieval_config import load_retrieval_config, override_config
+from .retrieval_config import MATCH_MODES, load_retrieval_config, override_config
 from .shape import MAX_AREA_FRAC, MIN_AREA_FRAC
 
 
@@ -79,10 +79,10 @@ def query_warnings(mask, mode, limits, n_results):
     """Explain query masks the library cannot match well, and empty result lists."""
     area = float(np.asarray(mask, dtype=bool).mean())
     warnings = []
-    if mode == "hard" and (area * limits.max_scale ** 2 < MIN_AREA_FRAC or area * limits.min_scale ** 2 > MAX_AREA_FRAC):
+    if mode in ("medium", "hard") and (area * limits.max_scale ** 2 < MIN_AREA_FRAC or area * limits.min_scale ** 2 > MAX_AREA_FRAC):
         warnings.append(
             f"query object covers {area:.2%} of the frame; library objects cover {MIN_AREA_FRAC:.1%}-{MAX_AREA_FRAC:.0%}, "
-            f"so no candidate fits the hard scale limits {limits.min_scale}-{limits.max_scale}; pick another --mask-index or use --mode soft"
+            f"so no candidate fits the {mode} scale limits {limits.min_scale}-{limits.max_scale}; pick another --mask-index or use --mode soft"
         )
     elif area < MIN_AREA_FRAC or area > MAX_AREA_FRAC:
         warnings.append(
@@ -90,7 +90,7 @@ def query_warnings(mask, mode, limits, n_results):
             "consider another --mask-index"
         )
     if n_results == 0:
-        warnings.append(f"no results in {mode} mode" + (" within the hard limits" if mode == "hard" else ""))
+        warnings.append(f"no results in {mode} mode" + (" within the transform limits" if mode in ("medium", "hard", "exact") else ""))
     return warnings
 
 
@@ -102,7 +102,7 @@ def build_parser():
     parser.add_argument("--prepared", action="store_true")
     parser.add_argument("--mask-index", type=int, default=None)
     parser.add_argument("--mask")
-    parser.add_argument("--mode", choices=("hard", "soft"), default="soft")
+    parser.add_argument("--mode", choices=MATCH_MODES, default="soft")
     parser.add_argument("--semantic", type=float, default=None)
     parser.add_argument("--min-subject", type=float, default=None, help="minimum library subject saliency score (0 disables)")
     parser.add_argument("--languages", default=None, help="comma-separated spoken languages; empty disables the filter")
@@ -175,14 +175,14 @@ def main(argv=None):
     query = QueryObject.from_mask(prepared, mask, clip_vector)
     results = rank(library, query, args.mode, semantic_weight=semantic, k=config.k, params=config)
     render_results(prepared, mask, results, library, out / "grid.jpg")
-    warnings = query_warnings(mask, args.mode, config.hard_limits, len(results))
+    warnings = query_warnings(mask, args.mode, config.limits_for(args.mode), len(results))
     for message in warnings:
         print(f"warning: {message}", file=sys.stderr)
     candidates = [{"index": i, "area_frac": float(np.asarray(det.mask, dtype=bool).mean()), "score": float(det.score)} for i, det in enumerate(detections)]
     payload = {
         "query": {"image": str(args.image), "prepared": bool(args.prepared), "x": float(x), "y": float(y), "mask_index": args.mask_index, "height": int(prepared.shape[0]), "width": int(prepared.shape[1]), "area_frac": float(mask.mean()), "candidates": candidates},
         "warnings": warnings,
-        "parameters": {"mode": args.mode, "semantic_weight": semantic, "min_subject_score": config.min_subject_score, "languages": list(config.languages), "keep_no_speech": config.keep_no_speech, "dedupe": config.dedupe, "k": config.k, "coarse_n": config.coarse_n, "hard_coarse_n": config.hard_coarse_n, "coarse_method": config.coarse_method, "pca_shortlist_factor": config.pca_shortlist_factor, "workers": config.workers, "hard_axis_ecc_threshold": config.hard_axis_ecc_threshold, "hard_axis_margin_deg": config.hard_axis_margin_deg,"hard_limits": config.hard_limits.__dict__, "soft_params": config.soft_params.__dict__},
+        "parameters": {"mode": args.mode, "semantic_weight": semantic, "min_subject_score": config.min_subject_score, "languages": list(config.languages), "keep_no_speech": config.keep_no_speech, "dedupe": config.dedupe, "k": config.k, "coarse_n": config.coarse_n, "hard_coarse_n": config.hard_coarse_n, "coarse_method": config.coarse_method, "pca_shortlist_factor": config.pca_shortlist_factor, "workers": config.workers, "hard_axis_ecc_threshold": config.hard_axis_ecc_threshold, "hard_axis_margin_deg": config.hard_axis_margin_deg,"hard_limits": config.limits_for(args.mode).__dict__, "level_preset": config.level_for(args.mode).__dict__, "soft_params": config.soft_params.__dict__},
         "coarse_method": results.coarse_method, "subject_filter": results.subject_filter, "language_filter": results.language_filter,
         "timings": results.timings,
         "results": [item.to_dict() for item in results],
