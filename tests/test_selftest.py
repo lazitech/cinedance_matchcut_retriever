@@ -1,9 +1,11 @@
 import json
+from pathlib import Path
 
 import numpy as np
 import pytest
 
 from matchcut_retriever.models import Detection
+from matchcut_retriever import selftest
 from matchcut_retriever.selftest import (
     choose_interior_click,
     main,
@@ -210,6 +212,117 @@ def test_empty_sample_summary_still_guards_candidate_pool(tmp_path):
 def test_merge_rejects_shard_without_pool_fingerprint():
     with pytest.raises(ValueError, match="Cannot merge.*fingerprints"):
         summarize_records([{"eligible_pool_fingerprint": "known", "results": {}}, {"results": {}}])
+
+
+@pytest.mark.parametrize("bad_summary", ["", '{"n":'])
+def test_bad_summary_falls_back_to_shard_records(tmp_path, caplog, bad_summary):
+    root = _build(tmp_path / "lib")
+    out = tmp_path / "shards"
+    kwargs = dict(n=2, seed=4, mask_source="gt", modes=("soft",), k_max=5,
+                  device="cpu", workers=1)
+    first = run_selftest(root, out, shard="0/2", **kwargs)
+    summary_path = out / "summary.json"
+    summary_path.write_text(bad_summary)
+    caplog.clear()
+    second = run_selftest(root, out, shard="1/2", **kwargs)
+    assert second["n"] == 2
+    assert second["eligible_pool_fingerprint"] == first["eligible_pool_fingerprint"]
+    assert "summary" in caplog.text.lower() and "warning" in caplog.text.lower()
+    assert not list(out.glob("*.tmp")) and not list(out.glob(".*.tmp"))
+
+    # Even without a readable summary, prior records must validate the pool.
+    summary_path.write_text(bad_summary)
+    records_path = out / "records-000-of-002.jsonl"
+    records = [json.loads(line) for line in records_path.read_text().splitlines()]
+    records[0]["eligible_pool_fingerprint"] = "different pool"
+    records_path.write_text("".join(json.dumps(record) + "\n" for record in records))
+    with pytest.raises(ValueError, match="candidate pool fingerprint"):
+        run_selftest(root, out, shard="1/2", **kwargs)
+    assert summary_path.read_text() == bad_summary
+
+
+@pytest.mark.parametrize("bad_summary", ["", '{"n":'])
+def test_summarize_only_handles_bad_summary_and_checks_records(tmp_path, caplog, bad_summary):
+    root = _build(tmp_path / "lib")
+    out = tmp_path / "out"
+    run_selftest(root, out, n=2, mask_source="gt", modes=("soft",), k_max=5,
+                 device="cpu", workers=1)
+    summary_path = out / "summary.json"
+    summary_path.write_text(bad_summary)
+    caplog.clear()
+    assert main(["--out", str(out), "--summarize-only"]) == 0
+    assert json.loads(summary_path.read_text())["n"] == 2
+    assert "summary" in caplog.text.lower() and "warning" in caplog.text.lower()
+    assert not list(out.glob("*.tmp")) and not list(out.glob(".*.tmp"))
+    summary_path.write_text(bad_summary)
+    records_path = out / "records.jsonl"
+    records = [json.loads(line) for line in records_path.read_text().splitlines()]
+    records[0]["eligible_pool_fingerprint"] = "different pool"
+    records_path.write_text("".join(json.dumps(record) + "\n" for record in records))
+    with pytest.raises(ValueError, match="candidate pool fingerprints"):
+        main(["--out", str(out), "--summarize-only"])
+    assert summary_path.read_text() == bad_summary
+
+
+@pytest.mark.parametrize("entrypoint", ["run", "merge"])
+@pytest.mark.parametrize("target", ["summary.json", "summary.md"])
+def test_summary_replace_failure_preserves_destination_and_cleans_temp(tmp_path, monkeypatch, entrypoint, target):
+    root = _build(tmp_path / "lib")
+    out = tmp_path / "out"
+    kwargs = dict(n=1, mask_source="gt", modes=("soft",), k_max=5, device="cpu", workers=1)
+    run_selftest(root, out, **kwargs)
+    destination = out / target
+    before_text = destination.read_text()
+    before_paths = set(out.iterdir())
+    real_replace = selftest.os.replace
+
+    def fail_at_target(src, dst):
+        if Path(dst) == destination:
+            # Before replacement, readers still see the old complete document.
+            assert destination.read_text() == before_text
+            assert Path(src).parent == out and Path(src).is_file()
+            raise OSError("injected replacement failure")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(selftest.os, "replace", fail_at_target)
+    with pytest.raises(OSError, match="injected replacement failure"):
+        if entrypoint == "run":
+            run_selftest(root, out, **kwargs)
+        else:
+            main(["--out", str(out), "--summarize-only"])
+    assert destination.read_text() == before_text
+    assert set(out.iterdir()) == before_paths
+
+
+@pytest.mark.parametrize("target", ["summary.json", "summary.md"])
+def test_summary_write_failure_preserves_destination_and_cleans_temp(tmp_path, monkeypatch, target):
+    destination = tmp_path / target
+    destination.write_text("previous complete summary")
+    before_paths = set(tmp_path.iterdir())
+    real_tempfile = selftest.tempfile.NamedTemporaryFile
+
+    class FailingWriter:
+        def __init__(self, stream):
+            self.stream = stream
+            self.name = stream.name
+
+        def __enter__(self):
+            self.stream.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self.stream.__exit__(*args)
+
+        def write(self, text):
+            self.stream.write(text[:3])
+            raise OSError("injected write failure")
+
+    monkeypatch.setattr(selftest.tempfile, "NamedTemporaryFile",
+                        lambda *args, **kwargs: FailingWriter(real_tempfile(*args, **kwargs)))
+    with pytest.raises(OSError, match="injected write failure"):
+        selftest._write_text_atomic(destination, "new complete summary")
+    assert destination.read_text() == "previous complete summary"
+    assert set(tmp_path.iterdir()) == before_paths
 
 
 def test_kmax_limits_supported_recall_cutoffs(tmp_path):

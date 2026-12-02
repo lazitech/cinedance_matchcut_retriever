@@ -12,6 +12,8 @@ import hashlib
 import io
 import json
 import logging
+import os
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Iterable
@@ -30,6 +32,35 @@ from .retrieval_config import load_retrieval_config, override_config
 LOGGER = logging.getLogger(__name__)
 _FILTER_CONTEXT_KEYS = ("min_subject_score", "eligible_pool_size", "eligible_pool_fingerprint",
                         "languages", "keep_no_speech", "language_filter")
+
+
+def _write_text_atomic(path: Path, text: str) -> None:
+    """Publish a complete summary file without exposing a truncated write."""
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                         prefix=f".{path.name}.", suffix=".tmp", delete=False) as stream:
+            temp_path = Path(stream.name)
+            stream.write(text)
+        os.replace(temp_path, path)
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
+
+
+def _read_summary(path: Path) -> dict[str, Any] | None:
+    """Ignore damaged summaries; individual records still validate the pool."""
+    if not path.is_file():
+        return None
+    try:
+        summary = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(summary, dict):
+            raise ValueError("expected a summary object")
+        return summary
+    except (ValueError, OSError) as exc:
+        LOGGER.warning("Cannot read %s (%s); falling back to per-record checks only",
+                       path.name, type(exc).__name__)
+        return None
 
 
 def sample_object_ids(objects, n: int = 200, seed: int = 0, eligible_ids: np.ndarray | None = None) -> list[int]:
@@ -270,8 +301,9 @@ def run_selftest(library_root: str | Path, out: str | Path, n: int = 200, seed: 
                 "language_filter": language_filter}
     summary_path = out / "summary.json"
     previous_contexts = previous_records
-    if summary_path.is_file():
-        previous_contexts = [*previous_records, json.loads(summary_path.read_text())]
+    previous_summary = _read_summary(summary_path)
+    if previous_summary is not None:
+        previous_contexts = [*previous_records, previous_summary]
     if any(context.get("eligible_pool_fingerprint") != pool_fingerprint for context in previous_contexts):
         raise ValueError("Cannot resume self-test: eligible candidate pool fingerprint changed or is missing; choose a new output directory")
     for record in previous_records:
@@ -356,8 +388,8 @@ def run_selftest(library_root: str | Path, out: str | Path, n: int = 200, seed: 
     # Keep the filter context in the summary even when no eligible objects
     # produced a record (for example, a threshold above every score).
     summary.update(settings)
-    (out / "summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
-    (out / "summary.md").write_text(_markdown(summary))
+    _write_text_atomic(out / "summary.json", json.dumps(summary, indent=2, sort_keys=True) + "\n")
+    _write_text_atomic(out / "summary.md", _markdown(summary))
     print((out / "summary.md").read_text(), end="")
     return summary
 
@@ -380,15 +412,15 @@ def main(argv: list[str] | None = None) -> int:
         records = _load_records(out)
         summary = summarize_records(records)
         summary_path = out / "summary.json"
-        if summary_path.is_file():
-            previous = json.loads(summary_path.read_text())
+        previous = _read_summary(summary_path)
+        if previous is not None:
             if not records:
                 # A zero-sample run has no records carrying the pool context.
                 summary.update({key: previous[key] for key in _FILTER_CONTEXT_KEYS if key in previous})
             elif previous.get("eligible_pool_fingerprint") is not None and previous["eligible_pool_fingerprint"] != summary.get("eligible_pool_fingerprint"):
                 raise ValueError("Cannot merge self-test records: eligible candidate pool fingerprint differs from the saved summary; use records from the same pool")
-        summary_path.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
-        (out / "summary.md").write_text(_markdown(summary))
+        _write_text_atomic(summary_path, json.dumps(summary, indent=2, sort_keys=True) + "\n")
+        _write_text_atomic(out / "summary.md", _markdown(summary))
         print((out / "summary.md").read_text(), end="")
         return 0
     if not args.library_root:

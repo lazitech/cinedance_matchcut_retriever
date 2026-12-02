@@ -34,7 +34,7 @@ def test_classify_transcript_rules():
     assert language.classify_transcript([{"text": "かな漢"}], detector)["lang"] == "ja"
     row = language.classify_transcript([{"text": "abcdefgh"}, {"text": "bonjour bonjour"}, {"text": "hey"}], detector)
     assert row["n_segments"] == 3
-    assert row["en_seg_frac"] == 8 / (8 + 14)
+    assert row["en_seg_frac"] == 0.364
     assert language.classify_transcript([{"text": "hello"}], detector)["en_seg_frac"] == ""
 
 

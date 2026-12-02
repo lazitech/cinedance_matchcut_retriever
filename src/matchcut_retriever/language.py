@@ -76,7 +76,7 @@ def classify_transcript(transcript: list[dict], detector) -> dict:
     return {"category": "short" if count < 20 else "speech", "lang": lang.lower(),
             "letters": count, "n_segments": len(segments),
             "en_conf": round(float(detector.english_confidence(text)), 3),
-            "en_seg_frac": english / total if total else ""}
+            "en_seg_frac": round(english / total, 3) if total else ""}
 
 
 def label_library(root: str | Path, annotation_dir: str | Path, detector, config=None) -> dict:
