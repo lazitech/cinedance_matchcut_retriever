@@ -6,6 +6,7 @@ import pytest
 from matchcut_retriever.models import Detection
 from matchcut_retriever.selftest import (
     choose_interior_click,
+    main,
     perturb_image_mask,
     run_selftest,
     sample_object_ids,
@@ -147,6 +148,68 @@ def test_unavailable_language_filter_warns_with_empty_sample(tmp_path, caplog):
                            device="cpu", workers=1, languages="en")
     assert summary["language_filter"].startswith("unavailable")
     assert "language filter unavailable" in caplog.text
+
+
+@pytest.mark.parametrize("sharded", [False, True])
+def test_resume_rejects_changed_pool_with_same_samples_count_and_status(tmp_path, sharded):
+    root = _make_root(tmp_path / "lib", clips=("a", "b", "c", "d"), frames_per_clip=1)
+    LibraryBuilder(root, [FakeSegmenter("mask2former")], FakeEmbedder()).process_clips(["a", "b", "c", "d"])
+    consolidate(root)
+    labels = root / "clip_language.csv"
+    labels.write_text("clip_id,category,lang\na,speech,en\nb,speech,en\nc,speech,en\nd,speech,fr\n")
+    # Only the unsampled candidate changes; the previous resume checks all agree.
+    assert sample_object_ids(range(4), 2, 1, [0, 1, 2]) == sample_object_ids(range(4), 2, 1, [0, 1, 3]) == [0, 1]
+    kwargs = dict(n=2, seed=1, mask_source="gt", modes=("soft",), k_max=5,
+                  device="cpu", workers=1, min_subject_score=0, languages="en")
+    out = tmp_path / "out"
+    first = run_selftest(root, out, shard="0/2" if sharded else None, **kwargs)
+    summary_before = (out / "summary.json").read_text()
+    records_before = {path.name: path.read_text() for path in out.glob("records*.jsonl")}
+    for content in records_before.values():
+        assert all(json.loads(line)["eligible_pool_fingerprint"] == first["eligible_pool_fingerprint"]
+                   for line in content.splitlines())
+    labels.write_text("clip_id,category,lang\na,speech,en\nb,speech,en\nc,speech,fr\nd,speech,en\n")
+    with pytest.raises(ValueError, match="Cannot resume.*candidate pool fingerprint"):
+        run_selftest(root, out, shard="1/2" if sharded else None, **kwargs)
+    assert (out / "summary.json").read_text() == summary_before
+    assert {path.name: path.read_text() for path in out.glob("records*.jsonl")} == records_before
+
+    if sharded:
+        # Independently produced shards must also be checked by --summarize-only.
+        other = tmp_path / "other"
+        second = run_selftest(root, other, shard="1/2", **kwargs)
+        assert first["eligible_pool_size"] == second["eligible_pool_size"] == 3
+        assert first["language_filter"] == second["language_filter"]
+        assert first["eligible_pool_fingerprint"] != second["eligible_pool_fingerprint"]
+        (out / "records-001-of-002.jsonl").write_text((other / "records-001-of-002.jsonl").read_text())
+        with pytest.raises(ValueError, match="Cannot merge.*candidate pool fingerprints"):
+            main(["--out", str(out), "--summarize-only"])
+        assert (out / "summary.json").read_text() == summary_before
+
+
+def test_empty_sample_summary_still_guards_candidate_pool(tmp_path):
+    root = _build(tmp_path / "lib")
+    labels = root / "clip_language.csv"
+    labels.write_text("clip_id,category,lang\na,speech,en\nb,speech,fr\n")
+    out = tmp_path / "empty"
+    kwargs = dict(n=0, mask_source="gt", modes=("soft",), device="cpu", workers=1,
+                  min_subject_score=0, languages="en")
+    summary = run_selftest(root, out, **kwargs)
+    assert summary["eligible_pool_fingerprint"]
+    assert not (out / "records.jsonl").read_text()
+    assert main(["--out", str(out), "--summarize-only"]) == 0
+    assert json.loads((out / "summary.json").read_text())["eligible_pool_fingerprint"] == summary["eligible_pool_fingerprint"]
+    assert run_selftest(root, out, **kwargs)["eligible_pool_fingerprint"] == summary["eligible_pool_fingerprint"]
+    before = (out / "summary.json").read_text()
+    labels.write_text("clip_id,category,lang\na,speech,fr\nb,speech,en\n")
+    with pytest.raises(ValueError, match="Cannot resume.*candidate pool fingerprint"):
+        run_selftest(root, out, **kwargs)
+    assert (out / "summary.json").read_text() == before
+
+
+def test_merge_rejects_shard_without_pool_fingerprint():
+    with pytest.raises(ValueError, match="Cannot merge.*fingerprints"):
+        summarize_records([{"eligible_pool_fingerprint": "known", "results": {}}, {"results": {}}])
 
 
 def test_kmax_limits_supported_recall_cutoffs(tmp_path):

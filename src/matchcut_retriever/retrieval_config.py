@@ -25,7 +25,7 @@ class RetrievalConfig:
     coarse_method: str = "auto"
     pca_shortlist_factor: int = 20
     min_subject_score: float = 0.5
-    languages: tuple[str, ...] = ()
+    languages: tuple[str, ...] = ("en",)
     keep_no_speech: bool = False
 
     def __post_init__(self):
@@ -84,7 +84,7 @@ def load_retrieval_config(path: str | Path | None = None) -> RetrievalConfig:
         coarse_method=method,
         pca_shortlist_factor=factor,
         min_subject_score=float(values.get("min_subject_score", 0.5)),
-        languages=values.get("languages", ()),
+        languages=values.get("languages", RetrievalConfig.languages),
         keep_no_speech=bool(values.get("keep_no_speech", False)),
     )
 

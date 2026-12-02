@@ -8,6 +8,7 @@ query pipeline on a configured library.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import io
 import json
 import logging
@@ -27,6 +28,8 @@ from .retrieval import Library, QueryObject, rank
 from .retrieval_config import load_retrieval_config, override_config
 
 LOGGER = logging.getLogger(__name__)
+_FILTER_CONTEXT_KEYS = ("min_subject_score", "eligible_pool_size", "eligible_pool_fingerprint",
+                        "languages", "keep_no_speech", "language_filter")
 
 
 def sample_object_ids(objects, n: int = 200, seed: int = 0, eligible_ids: np.ndarray | None = None) -> list[int]:
@@ -153,9 +156,12 @@ def _bucket(area_frac: float) -> str:
 
 def summarize_records(records: Iterable[dict[str, Any]], k_values: tuple[int, ...] = (1, 10, 50)) -> dict[str, Any]:
     records = list(records)
+    fingerprints = {record.get("eligible_pool_fingerprint") for record in records}
+    if len(fingerprints) > 1:
+        raise ValueError("Cannot merge self-test records: eligible candidate pool fingerprints differ or are missing; use records from the same pool")
     summary: dict[str, Any] = {"n": len(records), "modes": {}, "sam": {}}
     if records:
-        for key in ("min_subject_score", "eligible_pool_size", "languages", "keep_no_speech", "language_filter"):
+        for key in _FILTER_CONTEXT_KEYS:
             if key in records[0]: summary[key] = records[0][key]
     recorded_k = [int(record["k_max"]) for record in records if record.get("k_max") is not None]
     supported_max = min(recorded_k) if recorded_k else max(k_values, default=0)
@@ -254,10 +260,20 @@ def run_selftest(library_root: str | Path, out: str | Path, n: int = 200, seed: 
         LOGGER.warning("language filter unavailable; sampling without filtering: %s", language_filter)
     if config.languages and library.language_status == "valid":
         eligible = eligible[library.language_mask(config.languages, config.keep_no_speech)[eligible]]
+    # arange/flatnonzero and the intersections above preserve sorted object IDs.
+    # Hash the full pool in a fixed byte order, including candidates never sampled.
+    pool_fingerprint = hashlib.sha1(np.ascontiguousarray(eligible, dtype="<i8")).hexdigest()
     sample_ids = sample_object_ids(library.objects, n, seed, eligible)
     settings = {"min_subject_score": threshold, "eligible_pool_size": int(len(eligible)),
+                "eligible_pool_fingerprint": pool_fingerprint,
                 "languages": list(config.languages), "keep_no_speech": config.keep_no_speech,
                 "language_filter": language_filter}
+    summary_path = out / "summary.json"
+    previous_contexts = previous_records
+    if summary_path.is_file():
+        previous_contexts = [*previous_records, json.loads(summary_path.read_text())]
+    if any(context.get("eligible_pool_fingerprint") != pool_fingerprint for context in previous_contexts):
+        raise ValueError("Cannot resume self-test: eligible candidate pool fingerprint changed or is missing; choose a new output directory")
     for record in previous_records:
         index = int(record["sample_index"])
         mismatch = index < 0 or index >= len(sample_ids) or int(record["object_id"]) != sample_ids[index]
@@ -287,7 +303,7 @@ def run_selftest(library_root: str | Path, out: str | Path, n: int = 200, seed: 
             if sample_index % shard_count != shard_index or sample_index in existing:
                 continue
             row = library.objects.iloc[int(object_id)]
-            record: dict[str, Any] = {"sample_index": sample_index, "object_id": int(object_id), "clip_id": str(row.clip_id), "shot_no": int(row.shot_no), "keyframe_id": str(row.keyframe_id), "area_frac": float(row.area_frac), "segmenter": str(row.segmenter), "k_max": int(k_max), "min_subject_score": threshold, "eligible_pool_size": int(len(eligible)), "languages": list(config.languages), "keep_no_speech": config.keep_no_speech, "language_filter": language_filter, "results": {}}
+            record: dict[str, Any] = {"sample_index": sample_index, "object_id": int(object_id), "clip_id": str(row.clip_id), "shot_no": int(row.shot_no), "keyframe_id": str(row.keyframe_id), "area_frac": float(row.area_frac), "segmenter": str(row.segmenter), "k_max": int(k_max), **settings, "results": {}}
             try:
                 image = np.asarray(Image.open(library.keyframe_path(row.keyframe_id)).convert("RGB"), dtype=np.uint8)
                 source_mask = library.mask(object_id)
@@ -339,11 +355,7 @@ def run_selftest(library_root: str | Path, out: str | Path, n: int = 200, seed: 
     summary = summarize_records(records)
     # Keep the filter context in the summary even when no eligible objects
     # produced a record (for example, a threshold above every score).
-    summary["min_subject_score"] = threshold
-    summary["eligible_pool_size"] = int(len(eligible))
-    summary["languages"] = list(config.languages)
-    summary["keep_no_speech"] = config.keep_no_speech
-    summary["language_filter"] = language_filter
+    summary.update(settings)
     (out / "summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
     (out / "summary.md").write_text(_markdown(summary))
     print((out / "summary.md").read_text(), end="")
@@ -365,7 +377,20 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     out = Path(args.out)
     if args.summarize_only:
-        summary = summarize_records(_load_records(out)); (out / "summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n"); (out / "summary.md").write_text(_markdown(summary)); print((out / "summary.md").read_text(), end=""); return 0
+        records = _load_records(out)
+        summary = summarize_records(records)
+        summary_path = out / "summary.json"
+        if summary_path.is_file():
+            previous = json.loads(summary_path.read_text())
+            if not records:
+                # A zero-sample run has no records carrying the pool context.
+                summary.update({key: previous[key] for key in _FILTER_CONTEXT_KEYS if key in previous})
+            elif previous.get("eligible_pool_fingerprint") is not None and previous["eligible_pool_fingerprint"] != summary.get("eligible_pool_fingerprint"):
+                raise ValueError("Cannot merge self-test records: eligible candidate pool fingerprint differs from the saved summary; use records from the same pool")
+        summary_path.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
+        (out / "summary.md").write_text(_markdown(summary))
+        print((out / "summary.md").read_text(), end="")
+        return 0
     if not args.library_root:
         args.library_root = str(load_paths(args.config).library_root)
     run_selftest(args.library_root, out, n=args.n, seed=args.seed, mask_source=args.mask_source, modes=args.modes.split(","), k_max=args.k_max, semantic=args.semantic, config_path=args.config, retrieval_config=args.retrieval_config, device=args.device, workers=args.workers, coarse_n=args.coarse_n, hard_coarse_n=args.hard_coarse_n, coarse_method=args.coarse_method, pca_shortlist_factor=args.pca_shortlist_factor, min_subject_score=args.min_subject, preload=args.preload, shard=args.shard, render_failures=args.render_failures, languages=args.languages, keep_no_speech=args.keep_no_speech)

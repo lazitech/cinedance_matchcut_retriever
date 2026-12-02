@@ -418,6 +418,8 @@ def build_app(engine: QueryEngine | None = None, **engine_kwargs):
     if engine is None:
         engine = QueryEngine(**engine_kwargs)
     cfg = engine.config
+    language_label = ("English-language clips only" if not cfg.languages or cfg.languages == ("en",)
+                      else f"Only clips in: {', '.join(cfg.languages)}")
     # Gradio copies every served file (full source clips are tens of MB) into its cache;
     # drop copies older than 4 h every 30 min so the cache cannot grow without bound.
     with gr.Blocks(title="Match-Cut Retriever", delete_cache=(1800, 4 * 3600)) as app:
@@ -432,7 +434,7 @@ def build_app(engine: QueryEngine | None = None, **engine_kwargs):
             mode = gr.Radio(["soft", "hard"], value="soft", label="Mode")
             semantic = gr.Slider(-1, 1, value=float(cfg.semantic_weight), step=0.05, label="Semantic preference (prefer different class ← ignore → prefer same class)")
             min_subject = gr.Slider(0, 1, value=float(getattr(cfg, "min_subject_score", 0.5)), step=0.05, label="Minimum subject score")
-            language_only = gr.Checkbox(value=bool(cfg.languages), label="English-language clips only")
+            language_only = gr.Checkbox(value=bool(cfg.languages), label=language_label)
             k = gr.Slider(5, 50, value=min(20, max(5, cfg.k)), step=1, label="K")
         with gr.Accordion("Hard-mode limits", open=False):
             with gr.Row():

@@ -7,7 +7,7 @@ import pytest
 
 from matchcut_retriever.library import _summary, build_pca
 from matchcut_retriever.retrieval import Library, rank
-from matchcut_retriever.retrieval_config import RetrievalConfig, override_config
+from matchcut_retriever.retrieval_config import RetrievalConfig, load_retrieval_config, override_config
 from test_retrieval import make_library, query_for
 
 
@@ -118,3 +118,40 @@ def test_stats_reports_language_coverage(tmp_path):
     assert stats["language_status"] == "valid"
     assert stats["language_passing_clips"] == 1
     assert stats["language_passing_objects"] == 2
+
+
+def test_english_default_survives_omitted_config_and_overrides(tmp_path):
+    path = tmp_path / "retrieval.toml"
+    path.write_text("[retrieval]\nworkers = 1\n")
+    assert RetrievalConfig().languages == ("en",)
+    config = load_retrieval_config(path)
+    assert config.languages == ("en",)
+    assert load_retrieval_config(tmp_path / "absent.toml").languages == ("en",)
+    assert override_config(config, k=1).languages == ("en",)
+    assert override_config(config, languages=None).languages == ("en",)
+    for explicit_empty in ([], (), ""):
+        assert override_config(config, languages=explicit_empty).languages == ()
+    path.write_text("[retrieval]\nlanguages = []\n")
+    assert load_retrieval_config(path).languages == ()
+    assert override_config(load_retrieval_config(path), k=1).languages == ()
+
+
+def test_default_filter_and_explicit_empty_dict_parameters(tmp_path):
+    root = make_library(tmp_path, [("best", 0, "disc"), ("english", 0, "square")])
+    _labels(root, [("best", "speech", "fr"), ("english", "speech", "en")])
+    library, query = query_for(root)
+    params = {"workers": 1, "coarse_n": 1, "min_subject_score": 0}
+    results = rank(library, query, params=params, k=1)
+    assert results[0].clip_id == "english"
+    for explicit_empty in ([], (), ""):
+        results = rank(library, query, params={**params, "languages": explicit_empty}, k=1)
+        assert results[0].clip_id == "best" and results.language_filter == "off"
+
+
+def test_default_filter_without_labels_remains_available_for_queries(tmp_path):
+    root = make_library(tmp_path, [("best", 0, "disc"), ("other", 0, "square")])
+    library, query = query_for(root)
+    results = rank(library, query, params=RetrievalConfig(
+        workers=1, coarse_n=1, min_subject_score=0), k=1)
+    assert results[0].clip_id == "best"
+    assert results.language_filter.startswith("unavailable:")

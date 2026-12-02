@@ -149,22 +149,26 @@ def test_language_checkbox_reaches_rank(tmp_path, monkeypatch):
 
     pytest.importorskip("gradio")
     engine = _engine(tmp_path)
-    engine.config = replace(engine.config, languages=("fr",))
     received = []
     def fake_rank(*args, **kwargs):
         received.append(kwargs["params"].languages)
         return RankedResults()
     monkeypatch.setattr(app_module, "rank", fake_rank)
-    app = build_app(engine)
-    handler = next(dep.fn for dep in app.fns.values() if dep.fn is not None and dep.fn.__name__ == "do_search")
     image = np.full((80, 100, 3), 128, dtype=np.uint8)
     mask = np.zeros((80, 100), dtype=bool); mask[40:56, 50:70] = True
     state = {"prepared": image, "items": [{"mask": mask}]}
-    for value in (True, False):
-        handler("0: item", state, "soft", 0.0, 0.0, 5, 0.8, 1.25, 0.1, 6.0, value)
-    engine.config = replace(engine.config, languages=())
-    handler("0: item", state, "soft", 0.0, 0.0, 5, 0.8, 1.25, 0.1, 6.0, True)
-    assert received == [("fr",), (), ("en",)]
+    for languages, label in [(("en",), "English-language clips only"),
+                             (("fr", "de"), "Only clips in: fr, de"),
+                             ((), "English-language clips only")]:
+        engine.config = replace(engine.config, languages=languages)
+        app = build_app(engine)
+        checkbox = next(component for component in app.blocks.values()
+                        if component.__class__.__name__ == "Checkbox" and component.label == label)
+        assert checkbox.value is bool(languages)
+        handler = next(dep.fn for dep in app.fns.values() if dep.fn is not None and dep.fn.__name__ == "do_search")
+        for value in (True, False):
+            handler("0: item", state, "soft", 0.0, 0.0, 5, 0.8, 1.25, 0.1, 6.0, value)
+    assert received == [("en",), (), ("fr", "de"), (), ("en",), ()]
 
 
 def test_main_configures_and_launches_app(monkeypatch, tmp_path):
