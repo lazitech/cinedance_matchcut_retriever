@@ -1199,7 +1199,8 @@ def _summary(root: Path) -> dict[str, Any]:
         pca_state, pca_reason = _pca_status(root, meta) if meta else ("absent", "metadata missing")
         return {"objects": 0, "clips": 0, "keyframes": 0, "skipped_keyframes": 0,
                 "fingerprint_version": _fingerprint_version(meta), "pca_status": pca_state,
-                "pca_reason": pca_reason, "bytes": {}, **_subject_summary(root, meta)}
+                "pca_reason": pca_reason, "bytes": {}, **_subject_summary(root, meta),
+                **_language_summary(root, pd.Series([], dtype=str))}
     frame = read_parquet_buffered(objects_path)
     keyframes = int(frame["keyframe_id"].nunique()) if len(frame) else 0
     clips = int(frame["clip_id"].nunique()) if len(frame) else 0
@@ -1213,7 +1214,27 @@ def _summary(root: Path) -> dict[str, Any]:
     return {"objects": len(frame), "clips": clips, "keyframes": keyframes, "skipped_keyframes": 0,
             "objects_per_keyframe": (len(frame) / keyframes if keyframes else 0.0),
             "fingerprint_version": _fingerprint_version(meta), "pca_status": pca_state,
-            "pca_reason": pca_reason, "bytes": bytes_map, **_subject_summary(root, meta)}
+            "pca_reason": pca_reason, "bytes": bytes_map, **_subject_summary(root, meta),
+            **_language_summary(root, frame.clip_id)}
+
+
+def _language_summary(root: Path, object_clip_ids) -> dict[str, Any]:
+    from .language_filter import read_clip_languages, passing_clip_ids
+
+    config = load_retrieval_config()
+    labels, status, reason = read_clip_languages(root, object_clip_ids)
+    clips = objects = None
+    if not config.languages:
+        objects = len(object_clip_ids)
+        clips_path = root / "clips.txt"
+        clips = len(clips_path.read_text().split()) if clips_path.is_file() else int(object_clip_ids.nunique())
+    elif status == "valid":
+        passing = passing_clip_ids(labels, config.languages, config.keep_no_speech)
+        clips = len(passing)
+        objects = int(object_clip_ids.isin(passing).sum())
+    return {"language_status": status, "language_reason": reason,
+            "languages": list(config.languages), "keep_no_speech": config.keep_no_speech,
+            "language_passing_clips": clips, "language_passing_objects": objects}
 
 
 def _subject_summary(root: Path, meta: dict[str, Any]) -> dict[str, Any]:

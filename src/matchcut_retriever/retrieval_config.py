@@ -25,6 +25,8 @@ class RetrievalConfig:
     coarse_method: str = "auto"
     pca_shortlist_factor: int = 20
     min_subject_score: float = 0.5
+    languages: tuple[str, ...] = ()
+    keep_no_speech: bool = False
 
     def __post_init__(self):
         method = str(self.coarse_method).lower()
@@ -35,6 +37,8 @@ class RetrievalConfig:
         object.__setattr__(self, "coarse_method", method)
         object.__setattr__(self, "pca_shortlist_factor", int(self.pca_shortlist_factor))
         object.__setattr__(self, "min_subject_score", float(self.min_subject_score))
+        languages = self.languages.split(",") if isinstance(self.languages, str) else self.languages
+        object.__setattr__(self, "languages", tuple(str(lang).strip().lower() for lang in languages if str(lang).strip()))
 
     @property
     def min_scale(self): return self.hard_limits.min_scale
@@ -80,6 +84,8 @@ def load_retrieval_config(path: str | Path | None = None) -> RetrievalConfig:
         coarse_method=method,
         pca_shortlist_factor=factor,
         min_subject_score=float(values.get("min_subject_score", 0.5)),
+        languages=values.get("languages", ()),
+        keep_no_speech=bool(values.get("keep_no_speech", False)),
     )
 
 
@@ -93,7 +99,7 @@ def override_config(config: RetrievalConfig, **kwargs) -> RetrievalConfig:
         hard = replace(hard, **hard_updates)
     if soft_updates:
         soft = replace(soft, **soft_updates)
-    updates = {name: kwargs[name] for name in ("coarse_n", "hard_coarse_n", "workers", "k", "semantic_weight", "hard_axis_ecc_threshold", "hard_axis_margin_deg", "coarse_method", "pca_shortlist_factor", "min_subject_score") if kwargs.get(name) is not None}
+    updates = {name: kwargs[name] for name in ("coarse_n", "hard_coarse_n", "workers", "k", "semantic_weight", "hard_axis_ecc_threshold", "hard_axis_margin_deg", "coarse_method", "pca_shortlist_factor", "min_subject_score", "languages", "keep_no_speech") if kwargs.get(name) is not None}
     if "coarse_method" in updates:
         updates["coarse_method"] = str(updates["coarse_method"]).lower()
         if updates["coarse_method"] not in {"auto", "exact", "pca"}:

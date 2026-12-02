@@ -142,6 +142,31 @@ def test_build_app_with_injected_engine_does_not_launch(tmp_path):
     assert str(engine.clip_link_dir) in app.matchcut_allowed_paths
 
 
+def test_language_checkbox_reaches_rank(tmp_path, monkeypatch):
+    import pytest
+    from dataclasses import replace
+    from matchcut_retriever.retrieval import RankedResults
+
+    pytest.importorskip("gradio")
+    engine = _engine(tmp_path)
+    engine.config = replace(engine.config, languages=("fr",))
+    received = []
+    def fake_rank(*args, **kwargs):
+        received.append(kwargs["params"].languages)
+        return RankedResults()
+    monkeypatch.setattr(app_module, "rank", fake_rank)
+    app = build_app(engine)
+    handler = next(dep.fn for dep in app.fns.values() if dep.fn is not None and dep.fn.__name__ == "do_search")
+    image = np.full((80, 100, 3), 128, dtype=np.uint8)
+    mask = np.zeros((80, 100), dtype=bool); mask[40:56, 50:70] = True
+    state = {"prepared": image, "items": [{"mask": mask}]}
+    for value in (True, False):
+        handler("0: item", state, "soft", 0.0, 0.0, 5, 0.8, 1.25, 0.1, 6.0, value)
+    engine.config = replace(engine.config, languages=())
+    handler("0: item", state, "soft", 0.0, 0.0, 5, 0.8, 1.25, 0.1, 6.0, True)
+    assert received == [("fr",), (), ("en",)]
+
+
 def test_main_configures_and_launches_app(monkeypatch, tmp_path):
     calls = {}
     # main() points Gradio's temp dir at the library; setenv lets monkeypatch restore it.

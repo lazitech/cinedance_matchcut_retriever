@@ -21,6 +21,7 @@ from .masks import rle_decode
 from .memory import disable_transparent_hugepages
 from .parquet_io import read_parquet_buffered
 from .library import _pca_status, pca_files
+from .language_filter import read_clip_languages, passing_clip_ids
 from .retrieval_config import RetrievalConfig, load_retrieval_config
 from .shape import (
     FINGERPRINT_DIM,
@@ -42,11 +43,12 @@ LOGGER = logging.getLogger(__name__)
 class RankedResults(list):
     """List of :class:`Result` objects with coarse/rerank timing metadata."""
 
-    def __init__(self, values=(), timings=None, coarse_method="exact", subject_filter="off"):
+    def __init__(self, values=(), timings=None, coarse_method="exact", subject_filter="off", language_filter="off"):
         super().__init__(values)
         self.timings = timings or {}
         self.coarse_method = coarse_method
         self.subject_filter = subject_filter
+        self.language_filter = language_filter
 
 
 @dataclass(frozen=True)
@@ -100,6 +102,7 @@ class Result:
     within_limits: bool
     mode: str
     subject_score: float | None = None
+    clip_lang: str | None = None
 
     @property
     def scale(self) -> float:
@@ -145,7 +148,8 @@ class Library:
 
     def __init__(self, root: Path, objects: pd.DataFrame, masks_bin, shape_fp, clip_emb, meta, keyframes, shots,
                  shape_pca=None, pca_basis=None, pca_status="absent", pca_status_reason=None,
-                 subject_score=None, subject_status="absent", subject_status_reason=None):
+                 subject_score=None, subject_status="absent", subject_status_reason=None,
+                 clip_language=None, language_status="absent", language_status_reason=None):
         self.root = Path(root)
         self.objects = objects.reset_index(drop=True)
         self.masks_bin = masks_bin
@@ -161,6 +165,11 @@ class Library:
         self.subject_score = subject_score
         self.subject_status = subject_status
         self.subject_status_reason = subject_status_reason
+        self.clip_language = clip_language if clip_language is not None else {}
+        self.language_status = language_status
+        self.language_status_reason = language_status_reason
+        self._language_masks = {}
+        self._language_clip_counts = {}
         self._geometry_cache = {
             name: self.objects[name].to_numpy(copy=True)
             for name in ("frame_w", "frame_h", "cx", "cy", "area", "eccentricity", "angle")
@@ -274,8 +283,30 @@ class Library:
                 subject_status, subject_reason = "stale", str(exc)
             if subject_status != "valid":
                 LOGGER.warning("subject index unavailable at %s: %s", root, subject_reason)
+        labels, language_status, language_reason = read_clip_languages(root, objects.clip_id)
         return cls(root, objects, masks_bin, shape_fp, clip_emb, meta, keyframes, shots,
-                   shape_pca, basis, pca_status, pca_reason, subject_score, subject_status, subject_reason)
+                   shape_pca, basis, pca_status, pca_reason, subject_score, subject_status, subject_reason,
+                   labels, language_status, language_reason)
+
+    def language_mask(self, languages, keep_no_speech=False) -> np.ndarray:
+        """Cache vectorized membership for each configured language filter."""
+        key = (tuple(languages), bool(keep_no_speech))
+        if key not in self._language_masks:
+            passing = passing_clip_ids(self.clip_language, *key)
+            mask = self.objects.clip_id.isin(passing).to_numpy(dtype=bool)
+            mask.flags.writeable = False
+            self._language_masks[key] = mask
+            self._language_clip_counts[key] = len(passing)
+        return self._language_masks[key]
+
+    def language_filter_status(self, languages, keep_no_speech=False) -> str:
+        if not languages:
+            return "off"
+        if self.language_status != "valid":
+            return f"unavailable: {self.language_status_reason or self.language_status}"
+        self.language_mask(languages, keep_no_speech)
+        count = self._language_clip_counts[(tuple(languages), bool(keep_no_speech))]
+        return f"applied: {', '.join(languages)} ({count} clips)"
 
     def mask_bytes(self, object_id: int) -> bytes:
         """Return the object's RLE-encoded mask (decode with ``rle_decode``)."""
@@ -411,7 +442,7 @@ def rank(library: Library, query: QueryObject, mode: str = "soft", semantic_weig
         raise ValueError("mode must be 'soft' or 'hard'")
     if isinstance(params, dict):
         base = load_retrieval_config()
-        updates = {key: value for key, value in params.items() if key in {"coarse_n", "hard_coarse_n", "workers", "k", "semantic_weight", "coarse_method", "pca_shortlist_factor", "min_subject_score"}}
+        updates = {key: value for key, value in params.items() if key in {"coarse_n", "hard_coarse_n", "workers", "k", "semantic_weight", "coarse_method", "pca_shortlist_factor", "min_subject_score", "languages", "keep_no_speech"}}
         if isinstance(params.get("hard_limits"), dict):
             updates["hard_limits"] = HardLimits(**params["hard_limits"])
         if isinstance(params.get("soft_params"), dict):
@@ -436,6 +467,9 @@ def rank(library: Library, query: QueryObject, mode: str = "soft", semantic_weig
     started = time.perf_counter()
     subject_threshold = float(config.min_subject_score)
     subject_filter = "off"
+    language_filter = library.language_filter_status(config.languages, config.keep_no_speech)
+    if language_filter.startswith("unavailable"):
+        LOGGER.warning("language filter unavailable; proceeding without filtering: %s", language_filter)
     if subject_threshold > 0:
         if library.subject_status == "valid" and library.subject_score is not None:
             subject_filter = "applied"
@@ -467,6 +501,8 @@ def rank(library: Library, query: QueryObject, mode: str = "soft", semantic_weig
         coarse_n = config.coarse_n
     if subject_filter == "applied":
         survivor_ids = survivor_ids[np.asarray(library.subject_score[survivor_ids]) >= subject_threshold]
+    if config.languages and library.language_status == "valid":
+        survivor_ids = survivor_ids[library.language_mask(config.languages, config.keep_no_speech)[survivor_ids]]
     method = str(config.coarse_method).lower()
     if method not in {"auto", "exact", "pca"}:
         raise ValueError("coarse_method must be one of auto, exact, pca")
@@ -531,6 +567,7 @@ def rank(library: Library, query: QueryObject, mode: str = "soft", semantic_weig
             transform_ty_px=float(transform.ty), transform_tx_frac=float(transform.tx / query_w),
             transform_ty_frac=float(transform.ty / query_w), within_limits=bool(match.within_limits), mode=mode,
             subject_score=(float(library.subject_score[int(object_id)]) if library.subject_score is not None else None),
+            clip_lang=library.clip_language.get(clip_id, (None, None))[1] or None,
         ))
     rows.sort(key=lambda item: (-item.final_score, -item.geometric_score, item.object_id))
     merged: dict[tuple[str, int], Result] = {}
@@ -541,7 +578,7 @@ def rank(library: Library, query: QueryObject, mode: str = "soft", semantic_weig
     results = sorted(merged.values(), key=lambda item: (-item.final_score, -item.geometric_score, item.object_id))[:top_k]
     timings = {"coarse_search_s": float(coarse_time), "prefilter_s": float(prefilter_time), "rerank_s": float(rerank_time), "pca_s": float(pca_time), "rescore_s": float(rescore_time), "total_s": float(time.perf_counter() - started)}
     LOGGER.info("retrieval timings: %s", timings)
-    return RankedResults(results, timings, method, subject_filter)
+    return RankedResults(results, timings, method, subject_filter, language_filter)
 
 
 __all__ = ["Library", "QueryObject", "Result", "RankedResults", "rank"]

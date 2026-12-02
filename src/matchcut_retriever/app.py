@@ -194,16 +194,17 @@ class QueryEngine:
 
     def search(self, prepared, mask, mode=None, semantic=None, k=None,
                min_scale=None, max_scale=None, max_translate=None, max_rot=None,
-               min_subject=None):
+               min_subject=None, language_only=None):
         image = self._array(prepared)
         mask = np.asarray(mask, dtype=bool)
         mode = (mode or "soft").lower()
         weight = self.config.semantic_weight if semantic is None else float(semantic)
         clip_vector = self._clip_vector(image, mask) if weight != 0 else None
+        languages = None if language_only is None else ((self.config.languages or ("en",)) if language_only else ())
         params = override_config(self.config, min_scale=min_scale, max_scale=max_scale,
                                  max_translate_frac=max_translate, max_rot_deg=max_rot,
                                  k=k, semantic_weight=weight,
-                                 min_subject_score=min_subject)
+                                 min_subject_score=min_subject, languages=languages)
         query = QueryObject.from_mask(image, mask, clip_vector)
         with self._lock:
             results = rank(self.library, query, mode, semantic_weight=weight,
@@ -383,6 +384,8 @@ def _result_gallery_item(engine, prepared, query_mask, result, rank: int):
     caption += f" score={result.final_score:.3f} IoU={result.iou:.3f} cost={result.transform_cost:.3f}"
     if getattr(result, "subject_score", None) is not None:
         caption += f" subject={result.subject_score:.3f}"
+    if getattr(result, "clip_lang", None):
+        caption += f" lang={result.clip_lang}"
     if result.clip_cosine is not None:
         caption += f" CLIP={result.clip_cosine:.3f}"
     return panel, caption
@@ -429,6 +432,7 @@ def build_app(engine: QueryEngine | None = None, **engine_kwargs):
             mode = gr.Radio(["soft", "hard"], value="soft", label="Mode")
             semantic = gr.Slider(-1, 1, value=float(cfg.semantic_weight), step=0.05, label="Semantic preference (prefer different class ← ignore → prefer same class)")
             min_subject = gr.Slider(0, 1, value=float(getattr(cfg, "min_subject_score", 0.5)), step=0.05, label="Minimum subject score")
+            language_only = gr.Checkbox(value=bool(cfg.languages), label="English-language clips only")
             k = gr.Slider(5, 50, value=min(20, max(5, cfg.k)), step=1, label="K")
         with gr.Accordion("Hard-mode limits", open=False):
             with gr.Row():
@@ -484,20 +488,24 @@ def build_app(engine: QueryEngine | None = None, **engine_kwargs):
             from .render import _outline
             return _outline(st["prepared"], item["mask"], (255, 70, 40)), st, query_mask_download(st, idx)
 
-        def do_search(choice, st, mode_value, semantic_value, min_subject_value, k_value, min_s, max_s, trans, rot):
+        def do_search(choice, st, mode_value, semantic_value, min_subject_value, k_value, min_s, max_s, trans, rot, language_value=None):
             if not st or st.get("prepared") is None or not choice:
                 return [], "Click the query image first.", {}, None, no_download
             idx = int(str(choice).split(":", 1)[0]); item = st["items"][idx]
-            results, t, warns = engine.search(st["prepared"], item["mask"], mode_value, semantic_value, int(k_value), min_s, max_s, trans, rot, min_subject_value)
+            results, t, warns = engine.search(st["prepared"], item["mask"], mode_value, semantic_value, int(k_value), min_s, max_s, trans, rot, min_subject_value, language_value)
             gallery_items = [_result_gallery_item(engine, st["prepared"], item["mask"], r, rank)
                              for rank, r in enumerate(results, 1)]
             msg = "\n".join(f"⚠️ {w}" for w in warns) if warns else ""
             subject_filter = getattr(results, "subject_filter", None)
             if isinstance(subject_filter, str) and subject_filter.startswith("unavailable"):
                 msg += ("\n" if msg else "") + f"⚠️ Subject filter unavailable: {subject_filter}"
+            language_filter = getattr(results, "language_filter", "off")
+            if language_filter.startswith("unavailable"):
+                msg += ("\n" if msg else "") + f"⚠️ Language filter {language_filter}"
             if t:
                 msg += ("\n" if msg else "") + "Timings: " + ", ".join(f"{key}={value:.3f}s" for key, value in t.items())
                 msg += f" (coarse_method={getattr(results, 'coarse_method', 'exact')})"
+            msg += ("\n" if msg else "") + f"Language filter: {language_filter}"
             # A new result list invalidates the previously exported result mask.
             return gallery_items, msg, {"results": [r.to_dict() for r in results]}, results, no_download
 
@@ -547,7 +555,7 @@ def build_app(engine: QueryEngine | None = None, **engine_kwargs):
         # pixel index before the longer SAM call is queued.
         image.select(on_select, [image], [prepared_view, candidates, warnings, state, query_mask_btn], queue=False)
         candidates.change(on_candidate, [candidates, state], [prepared_view, state, query_mask_btn])
-        search_btn.click(do_search, [candidates, state, mode, semantic, min_subject, k, min_scale, max_scale, max_translate, max_rot], [gallery, timings, breakdown, result_state, result_mask_btn])
+        search_btn.click(do_search, [candidates, state, mode, semantic, min_subject, k, min_scale, max_scale, max_translate, max_rot, language_only], [gallery, timings, breakdown, result_state, result_mask_btn])
         # A new upload invalidates the query mask exported for the previous image.
         image.change(lambda _img: no_download, [image], [query_mask_btn], queue=False)
         gallery.select(on_result, [result_state], [breakdown, video_info, video, result_mask_btn])

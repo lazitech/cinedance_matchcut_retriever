@@ -117,6 +117,9 @@ def test_pool_pipeline_deduplicates_and_is_stable(tmp_path):
     root = _make_root(tmp_path, clips=("a", "b", "c"), frames_per_clip=1)
     LibraryBuilder(root, [FakeSegmenter("sam2_auto")], FakeEmbedder()).process_clips(["a", "b", "c"])
     consolidate(root)
+    (root / "clip_language.csv").write_text(
+        "clip_id,category,lang\na,speech,en\nb,speech,en\nc,speech,fr\n"
+    )
     image_path = tmp_path / "query.png"
     Image.fromarray(np.full((80, 100, 3), 128, dtype=np.uint8)).save(image_path)
     spec = tmp_path / "queries.toml"
@@ -128,6 +131,7 @@ def test_pool_pipeline_deduplicates_and_is_stable(tmp_path):
     entries = first["queries"]["q1"]
     assert entries
     assert all(item["clip_id"] != "a" for item in entries)
+    assert all(item["clip_id"] == "b" for item in entries), "pool must retain the default language filter"
     assert all("object_id" in item for item in entries)
     assert all(not ({"mode", "rank", "score"} & set(item)) for item in entries)
     keys = {(item["clip_id"], item["shot_no"], item["object_id"]) for item in entries}

@@ -97,6 +97,58 @@ def test_end_to_end_resume_and_shards(tmp_path):
     assert sh_summary["modes"]["gt"]["soft"]["recall"] == result["modes"]["gt"]["soft"]["recall"]
 
 
+def test_sampling_respects_language_filter(tmp_path):
+    import pandas as pd
+    root = _build(tmp_path / "lib")
+    pd.DataFrame([
+        {"clip_id": "a", "category": "speech", "lang": "en"},
+        {"clip_id": "b", "category": "speech", "lang": "fr"},
+    ]).to_csv(root / "clip_language.csv", index=False)
+    out = tmp_path / "filtered"
+    summary = run_selftest(root, out, n=100, mask_source="gt", modes=("soft",), k_max=5,
+                           device="cpu", workers=1, min_subject_score=0, languages="en")
+    records = [json.loads(line) for line in (out / "records.jsonl").read_text().splitlines()]
+    assert records and {row["clip_id"] for row in records} == {"a"}
+    assert summary["eligible_pool_size"] == len(records)
+    assert summary["languages"] == ["en"] and summary["keep_no_speech"] is False
+
+
+def test_resume_rejects_changed_language_filter_and_legacy_records(tmp_path):
+    import pandas as pd
+    root = _build(tmp_path / "lib")
+    labels = root / "clip_language.csv"
+    pd.DataFrame([
+        {"clip_id": "a", "category": "speech", "lang": "en"},
+        {"clip_id": "b", "category": "speech", "lang": "fr"},
+    ]).to_csv(labels, index=False)
+    out = tmp_path / "resume"
+    kwargs = dict(n=100, mask_source="gt", modes=("soft",), k_max=5,
+                  device="cpu", workers=1, min_subject_score=0)
+    run_selftest(root, out, languages="en", **kwargs)
+    records_path = out / "records.jsonl"
+    before = records_path.read_text()
+    with pytest.raises(ValueError, match="Cannot resume"):
+        run_selftest(root, out, languages="fr", **kwargs)
+    assert records_path.read_text() == before
+    records = [json.loads(line) for line in before.splitlines()]
+    for record in records:
+        for key in ("languages", "keep_no_speech", "language_filter"):
+            record.pop(key)
+    legacy = "".join(json.dumps(record) + "\n" for record in records)
+    records_path.write_text(legacy)
+    with pytest.raises(ValueError, match="Cannot resume"):
+        run_selftest(root, out, languages="en", **kwargs)
+    assert records_path.read_text() == legacy
+
+
+def test_unavailable_language_filter_warns_with_empty_sample(tmp_path, caplog):
+    root = _build(tmp_path / "lib")
+    summary = run_selftest(root, tmp_path / "out", n=0, mask_source="gt", modes=("soft",),
+                           device="cpu", workers=1, languages="en")
+    assert summary["language_filter"].startswith("unavailable")
+    assert "language filter unavailable" in caplog.text
+
+
 def test_kmax_limits_supported_recall_cutoffs(tmp_path):
     root = _build(tmp_path / "lib")
     out = tmp_path / "k5"

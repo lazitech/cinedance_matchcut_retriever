@@ -63,6 +63,21 @@ to the current index generation. Use the CLI override `query --min-subject SCORE
 **Minimum subject score** slider in the app. If the subject index is absent or stale, retrieval
 continues without filtering and reports that state in its results.
 
+### Language filter
+
+The language filter restricts retrieval at query time to clips whose spoken language is
+configured; it deletes nothing from the library. Label every clip before searching:
+
+```bash
+PYTHONPATH=src .venv/bin/python -m matchcut_retriever.language --config configs/local.toml
+```
+
+This step needs the optional `lang` extra and must be rerun after ingesting new clips.
+`configs/retrieval.toml` controls `languages` (default `["en"]`; an empty list disables
+filtering) and `keep_no_speech` (default `false`). The app's **English-language clips only**
+checkbox toggles the configured languages. The query and self-test CLIs also accept
+`--languages en,fr` (`--languages ""` disables filtering) and `--keep-no-speech`.
+
 ## Gradio UI
 
 Queries load SAM and CLIP, so run the UI on the GPU server with both extras installed

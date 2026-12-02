@@ -17,5 +17,7 @@ workers = 8
 k = 20
 semantic_weight = 0.0
 min_subject_score = 0.5
+languages = ["en"]
+keep_no_speech = false
 hard_axis_ecc_threshold = 0.8
 hard_axis_margin_deg = 10.0
