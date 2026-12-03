@@ -22,8 +22,8 @@ hard_axis_ecc_threshold = 0.8
 hard_axis_margin_deg = 10.0
 
 [retrieval.appearance]
-structure_weight = 0.3
-face_weight = 0.3
+structure_weight = 0.0
+face_weight = 0.6
 pool_keys = 150
 rows_per_key = 3
 face_score_threshold = 0.6

@@ -6,7 +6,7 @@ from matchcut_retriever.selftest import _validate_appearance_weights, build_pars
 
 def test_appearance_defaults_and_toml_overrides(tmp_path):
     defaults = RetrievalConfig()
-    assert (defaults.structure_weight, defaults.face_weight, defaults.pool_keys, defaults.rows_per_key) == (0.3, 0.3, 150, 3)
+    assert (defaults.structure_weight, defaults.face_weight, defaults.pool_keys, defaults.rows_per_key) == (0.0, 0.6, 150, 3)
     path = tmp_path / "retrieval.toml"
     path.write_text('[retrieval.appearance]\nstructure_weight=0.7\nface_weight=0.0\npool_keys=12\nrows_per_key=2\nface_score_threshold=0.8\nface_missing_score=0.2\nface_model="model.onnx"\n')
     config = load_retrieval_config(path)

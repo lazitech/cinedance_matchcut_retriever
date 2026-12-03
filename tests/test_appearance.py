@@ -177,7 +177,7 @@ def test_rank_face_unavailable_or_no_query_face_keeps_structure(tmp_path, monkey
     root = make_library(tmp_path/'lib', [('a', 0, 'square')])
     lib = Library.load(root)
     query = QueryObject.from_mask(np.full((80, 120, 3), 30, np.uint8), lib.mask(0))
-    cfg = RetrievalConfig(workers=1, face_model=str(tmp_path/'missing.onnx'))
+    cfg = RetrievalConfig(workers=1, structure_weight=.3, face_weight=.3, face_model=str(tmp_path/'missing.onnx'))
     results = rank(lib, query, 'exact', params=cfg)
     assert 'face: unavailable:' in results.appearance
     assert results[0].face_term is None and results[0].structure_sim is not None

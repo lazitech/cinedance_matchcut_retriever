@@ -116,7 +116,8 @@ a face, the face's screen-space orientation. The structure descriptor resizes th
 region to 64×64, builds magnitude-weighted unsigned gradient histograms with eight bins
 in each of a 4×4 grid of cells, and L2-normalizes each cell. The weighted structure similarity and face
 term are added to the existing score. `[retrieval.appearance]` in `configs/retrieval.toml`
-sets both weights to 0.3 by default; use the app sliders or query CLI flags
+sets the structure weight to 0 and the face weight to 0.6 by default
+(calibration showed the structure term adds little for face orientation); use the app sliders or query CLI flags
 `--structure-weight` and `--face-weight` to change them. Setting both to zero disables
 the stage and retains the original ranking without loading candidate keyframes.
 
