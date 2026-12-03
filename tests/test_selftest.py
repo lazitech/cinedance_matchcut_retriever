@@ -277,6 +277,45 @@ def test_empty_sample_summary_still_guards_candidate_pool(tmp_path):
     assert (out / "summary.json").read_text() == before
 
 
+def test_pruned_keyframe_changes_selftest_pool_and_rejects_resume_and_merge(tmp_path):
+    import pandas as pd
+
+    root = _build(tmp_path / "lib")
+    out = tmp_path / "original"
+    kwargs = dict(n=100, seed=1, mask_source="gt", modes=("exact",), k_max=5,
+                  device="cpu", workers=1, min_subject_score=0, languages=())
+    first = run_selftest(root, out, **kwargs)
+    records_path = out / "records.jsonl"
+    original_records_text = records_path.read_text()
+    original_records = [json.loads(line) for line in original_records_text.splitlines()]
+    original_summary_text = (out / "summary.json").read_text()
+
+    keyframes_path = root / "keyframes.parquet"
+    keyframes = pd.read_parquet(keyframes_path)
+    removed_id = keyframes.iloc[0].keyframe_id
+    assert any(record["keyframe_id"] == removed_id for record in original_records)
+    keyframes.iloc[1:].to_parquet(keyframes_path, index=False)
+    with pytest.raises(ValueError, match="Cannot resume.*candidate pool fingerprint"):
+        run_selftest(root, out, **kwargs)
+    assert records_path.read_text() == original_records_text
+    assert (out / "summary.json").read_text() == original_summary_text
+
+    fresh_out = tmp_path / "fresh"
+    fresh = run_selftest(root, fresh_out, **kwargs)
+    fresh_records = [json.loads(line) for line in (fresh_out / "records.jsonl").read_text().splitlines()]
+    objects = pd.read_parquet(root / "objects.parquet")
+    expected_ids = set(objects.loc[objects.keyframe_id.isin(keyframes.iloc[1:].keyframe_id), "object_id"])
+    assert {record["object_id"] for record in fresh_records} == expected_ids
+    assert all(record["keyframe_id"] != removed_id for record in fresh_records)
+    assert fresh["eligible_pool_size"] == len(expected_ids) < first["eligible_pool_size"]
+    assert fresh["eligible_pool_fingerprint"] != first["eligible_pool_fingerprint"]
+    assert all(record["eligible_pool_fingerprint"] == fresh["eligible_pool_fingerprint"]
+               for record in fresh_records)
+    assert not fresh["failures"]
+    with pytest.raises(ValueError, match="Cannot merge.*candidate pool fingerprints"):
+        summarize_records(original_records + fresh_records)
+
+
 def test_merge_rejects_shard_without_pool_fingerprint():
     with pytest.raises(ValueError, match="Cannot merge.*fingerprints"):
         summarize_records([{"eligible_pool_fingerprint": "known", "results": {}}, {"results": {}}])

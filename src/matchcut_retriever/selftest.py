@@ -348,6 +348,7 @@ def run_selftest(library_root: str | Path, out: str | Path, n: int = 200, seed: 
         LOGGER.warning("language filter unavailable; sampling without filtering: %s", language_filter)
     if config.languages and library.language_status == "valid":
         eligible = eligible[library.language_mask(config.languages, config.keep_no_speech)[eligible]]
+    eligible = eligible[library.keyframe_present[eligible]]
     # arange/flatnonzero and the intersections above preserve sorted object IDs.
     # Hash the full pool in a fixed byte order, including candidates never sampled.
     pool_fingerprint = hashlib.sha1(np.ascontiguousarray(eligible, dtype="<i8")).hexdigest()
