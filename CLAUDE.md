@@ -187,7 +187,7 @@ bakeoff/、eval/           实验输出
   - 上传图片、点选主体、在候选 mask 之间切换
   - 切换模式、调硬约束参数、调语义滑杆
   - 结果网格；点开某条结果播放**完整的原始 clip**（不重新编码，2026-11-29 用户决定，原来只播命中镜头），文件名为 `<clip_id>_frame<N>.mp4`，N 是命中关键帧在 clip 里的帧号（从 0 开始，取自 `keyframes.parquet` 的 `frame_idx`），界面上同时显示帧号、秒数和镜头起止时间
-  - 两个下载按钮（2026-12-01 用户要求）：查询主体 mask（PNG 0/255，上传原图分辨率，裁掉的黑边处为 0，`query_mask_<W>x<H>.png`）；选中结果的对象 mask（库里 640 宽的 mask 双线性放大到原始视频分辨率后取 0.5 阈值，`<clip_id>_frame<N>_mask.png`）。文件写在 `<library>/cache/mask_exports/<uuid>/`，超过 4 小时自动删
+  - 一键下载素材包（2026-12-02 用户要求，取代 2026-12-01 的两个 mask 下载按钮）：选中结果后，视频先显示，链式的 `make_bundle` 再写 `matchcut_<clip_id>_frame<N>.zip`，内容：原始 clip（ZIP_STORED，不重新编码）；对象 mask（库里 640 宽的 mask 双线性放大到原始视频分辨率后取 0.5 阈值，`<clip_id>_frame<N>_mask.png`）；上传原图 `query_image.png` 和查询主体 mask（PNG 0/255，上传原图分辨率，裁掉的黑边处为 0，`query_mask_<W>x<H>.png`，取**搜索时**的候选 mask）；`match.json`（帧号、时间、分数、搜索参数，以及把原视频像素映射到上传原图像素的 2×3 仿射 `video_to_query_affine` = 原图←分析分辨率 · cover-fit 加匹配变换 · 关键帧←视频）。包写在 Gradio 缓存里的 `matchcut_bundles/<uuid>/`（避免 Gradio 再复制一份），同一页面选下一条结果时删掉上一个包，超过 4 小时自动删
   - 用 `share=True` 开公开链接（走代理）
 
 ### 6.5 评估

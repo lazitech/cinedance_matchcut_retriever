@@ -373,13 +373,14 @@ def test_hit_frame_falls_back_to_actual_fps(tmp_path):
     assert frame_idx == 12 and Path(path).name == "a_frame12.mp4"
 
 
-def test_on_result_shows_full_clip_and_hit_frame(tmp_path):
+def test_on_result_shows_full_clip_then_builds_bundle(tmp_path):
     import pytest
+    import zipfile
 
     gr = pytest.importorskip("gradio")
     from gradio.helpers import special_args
 
-    engine, _ = _clip_engine(tmp_path)
+    engine, video_root = _clip_engine(tmp_path)
     image = np.full((80, 100, 3), 128, dtype=np.uint8)
     mask = np.zeros((80, 100), dtype=bool)
     mask[40:56, 50:70] = True
@@ -387,18 +388,108 @@ def test_on_result_shows_full_clip_and_hit_frame(tmp_path):
     assert results
     app = build_app(engine)
     assert str(engine.clip_link_dir) in app.matchcut_allowed_paths
-    handler = next(dep.fn for dep in app.fns.values() if dep.fn is not None and dep.fn.__name__ == "on_result")
+    handlers = {dep.fn.__name__: dep.fn for dep in app.fns.values() if dep.fn is not None}
     event = gr.SelectData(None, {"index": 0, "value": None})
-    args, *_ = special_args(handler, [list(results)], None, event)
-    breakdown, info, path, mask_button = handler(*args)
+    args, *_ = special_args(handlers["on_result"], [list(results)], None, event)
+    breakdown, info, path, button, selected, status = handlers["on_result"](*args)
     expected = engine.hit_frame(results[0].clip_id, results[0].keyframe_id, results[0].t_s)
     assert breakdown["hit_frame_idx"] == expected
     assert Path(path).name == f"{results[0].clip_id}_frame{expected}.mp4"
     assert f"hit frame {expected}" in info and "error" not in breakdown
-    # The result-mask download is enabled and named like the clip.
-    assert mask_button["interactive"] is True
-    assert Path(mask_button["value"]).name == f"{results[0].clip_id}_frame{expected}_mask.png"
-    assert str(engine.mask_export_dir) in app.matchcut_allowed_paths
+    # The video shows first; the bundle button stays disabled until the chained step runs.
+    assert button["interactive"] is False and selected["frame_idx"] == expected
+    query = {"mask": mask, "transform": None, "orig_shape": None, "original": image, "params": {"mode": "soft"}}
+    button, bundle, note = handlers["make_bundle"](selected, query, None)
+    assert button["interactive"] is True and button["value"] == bundle and "Bundle ready" in note
+    assert Path(bundle).name == f"matchcut_{results[0].clip_id}_frame{expected}.zip"
+    assert str(engine.bundle_dir) in app.matchcut_allowed_paths
+    with zipfile.ZipFile(bundle) as archive:
+        names = set(archive.namelist())
+        stem = f"{results[0].clip_id}_frame{expected}"
+        assert names == {f"{stem}.mp4", f"{stem}_mask.png", "query_mask_100x80.png", "query_image.png", "match.json"}
+        assert archive.read(f"{stem}.mp4") == (video_root / f"{results[0].clip_id}.mp4").read_bytes()
+    # Selecting another result discards the previous bundle.
+    _, second, _ = handlers["make_bundle"](selected, None, bundle)
+    assert not Path(bundle).exists() and Path(second).exists()
+    assert handlers["make_bundle"](None, None, second)[0]["interactive"] is False and not Path(second).exists()
+
+
+def _read_png(archive, name):
+    return cv2.imdecode(np.frombuffer(archive.read(name), np.uint8), cv2.IMREAD_UNCHANGED)
+
+
+def test_bundle_masks_and_video_to_query_affine(tmp_path):
+    import json
+    import zipfile
+    from matchcut_retriever.framing import prepare_image
+
+    engine, _ = _clip_engine(tmp_path)
+    object_id = 0
+    library_mask = np.asarray(engine.library.mask(object_id), dtype=bool)
+    row = engine.library.objects.iloc[object_id]
+    # Query = the library object itself, on an upload with 20-px black bars added.
+    kh, kw = library_mask.shape
+    keyframe = np.full((kh, kw, 3), 128, dtype=np.uint8)
+    upload = np.zeros((kh + 40, kw, 3), dtype=np.uint8)
+    upload[20:20 + kh] = keyframe
+    prepared, transform = prepare_image(upload, long_side=640)
+    query_mask = app_module.resize_mask(library_mask, prepared.shape[:2])
+    results, _, _ = engine.search(prepared, query_mask, mode="exact", semantic=0.0, k=5)
+    hit = next(r for r in results if r.object_id == object_id)
+    query = {"mask": query_mask, "transform": transform, "orig_shape": upload.shape[:2], "original": upload,
+             "params": {"mode": "exact"}}
+    bundle = engine.match_bundle(hit, 13, query)
+    with zipfile.ZipFile(bundle) as archive:
+        manifest = json.loads(archive.read("match.json"))
+        result_mask = _read_png(archive, f"{row.clip_id}_frame13_mask.png")
+        query_png = _read_png(archive, f"query_mask_{kw}x{kh + 40}.png")
+        query_image = cv2.cvtColor(_read_png(archive, "query_image.png"), cv2.COLOR_BGR2RGB)
+    # Result mask at source-video size (the synthetic video is 80x120), binary.
+    assert result_mask.shape == (120, 80) and set(np.unique(result_mask)) <= {0, 255}
+    assert ((result_mask > 0) == app_module.resize_mask(library_mask, (120, 80))).all()
+    # Query mask and image at upload size; the cropped bars stay empty.
+    assert query_png.shape == upload.shape[:2] and not query_png[:20].any() and not query_png[-20:].any()
+    assert (query_image == upload).all()
+    assert manifest["hit_frame_idx"] == 13 and manifest["video"]["width"] == 80
+    assert manifest["search"] == {"mode": "exact"} and manifest["result"]["object_id"] == object_id
+    # Warping the video-resolution result mask with the affine lands on the query mask.
+    affine = np.array(manifest["video_to_query_affine"])
+    warped = cv2.warpAffine((result_mask > 0).astype(np.uint8), affine, (upload.shape[1], upload.shape[0]),
+                            flags=cv2.INTER_NEAREST) > 0
+    truth = query_png > 0
+    assert (warped & truth).sum() / (warped | truth).sum() > 0.9
+    # Without a source video the bundle still has the mask at keyframe resolution.
+    engine.paths = None
+    with zipfile.ZipFile(engine.match_bundle(hit, None)) as archive:
+        names = archive.namelist()
+        assert f"{row.clip_id}_object{object_id}_mask.png" in names and not any(n.endswith(".mp4") for n in names)
+        assert _read_png(archive, f"{row.clip_id}_object{object_id}_mask.png").shape == library_mask.shape
+        assert json.loads(archive.read("match.json"))["video"]["missing"] is True
+
+
+def test_search_snapshots_query_for_bundle(tmp_path):
+    import pytest
+
+    gr = pytest.importorskip("gradio")
+    from gradio.helpers import special_args
+
+    engine = _engine(tmp_path)
+    app = build_app(engine)
+    handlers = {dep.fn.__name__: dep.fn for dep in app.fns.values() if dep.fn is not None}
+    image = np.full((90, 160, 3), 128, dtype=np.uint8)
+    event = gr.SelectData(None, {"index": [80, 45], "value": None})
+    args, *_ = special_args(handlers["on_select"], [image], None, event)
+    preview, radio, message, st = handlers["on_select"](*args)
+    assert st["original"] is image and st["orig_shape"] == (90, 160)
+    preview2, st2 = handlers["on_candidate"](radio["value"], st)
+    assert st2 is st
+    empty = handlers["do_search"](None, st, "soft", 0.0, 0.5, 5, 0.8, 1.25, 0.1, 6.0)
+    assert len(empty) == 7 and empty[4]["interactive"] is False and empty[5] is None
+    searched = handlers["do_search"](radio["value"], st, "medium", 0.0, 0.0, 5, 0.8, 1.25, 0.1, 6.0)
+    assert len(searched) == 7 and searched[4]["interactive"] is False and searched[6] == ""
+    query = searched[5]
+    assert query["original"] is image and query["mask"] is st["items"][0]["mask"]
+    assert query["params"]["mode"] == "medium" and query["params"]["limits"]["max_rot_deg"] == 6.0
 
 
 def test_mask_to_original_undoes_crop_and_resize():
@@ -417,65 +508,6 @@ def test_mask_to_original_undoes_crop_and_resize():
     iou = (back & truth).sum() / (back | truth).sum()
     assert iou > 0.95
 
-
-def test_query_mask_file_is_binary_png_at_upload_size(tmp_path):
-    engine = _engine(tmp_path)
-    image = np.zeros((140, 200, 3), dtype=np.uint8)
-    image[20:120] = 128
-    prepared, items, transform, orig_shape = engine.candidates(image, 100, 70, return_transform=True)
-    assert orig_shape == (140, 200) and items
-    path = Path(engine.query_mask_file(items[0]["mask"], transform, orig_shape))
-    assert path.name == "query_mask_200x140.png" and path.parent.parent == engine.mask_export_dir
-    saved = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
-    assert saved.shape == (140, 200) and set(np.unique(saved)) <= {0, 255}
-    assert saved[70, 100] == 255 and not saved[:20].any()
-    # Every export gets its own directory, so two viewers never overwrite each other.
-    other = Path(engine.query_mask_file(items[0]["mask"], transform, orig_shape))
-    assert other != path and other.name == path.name
-
-
-def test_result_mask_file_matches_source_video_size(tmp_path):
-    engine, _ = _clip_engine(tmp_path)
-    object_id = 0
-    library_mask = np.asarray(engine.library.mask(object_id), dtype=bool)
-    clip_id = str(engine.library.objects.iloc[object_id].clip_id)
-    path = Path(engine.result_mask_file(clip_id, object_id, 13))
-    assert path.name == f"{clip_id}_frame13_mask.png"
-    saved = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
-    assert saved.shape == (120, 80)  # the synthetic source video is 80x120
-    assert set(np.unique(saved)) <= {0, 255}
-    expected = app_module.resize_mask(library_mask, (120, 80))
-    assert ((saved > 0) == expected).all()
-    # Without the source video the mask stays at keyframe resolution.
-    fallback = cv2.imread(engine.result_mask_file("missing", object_id), cv2.IMREAD_UNCHANGED)
-    assert fallback.shape == library_mask.shape
-
-
-def test_select_and_candidate_enable_query_mask_download(tmp_path):
-    import pytest
-
-    gr = pytest.importorskip("gradio")
-    from gradio.helpers import special_args
-
-    engine = _engine(tmp_path)
-    app = build_app(engine)
-    handlers = {dep.fn.__name__: dep.fn for dep in app.fns.values() if dep.fn is not None}
-    image = np.full((90, 160, 3), 128, dtype=np.uint8)
-    event = gr.SelectData(None, {"index": [80, 45], "value": None})
-    args, *_ = special_args(handlers["on_select"], [image], None, event)
-    preview, radio, message, st, button = handlers["on_select"](*args)
-    assert button["interactive"] is True
-    assert Path(button["value"]).name == "query_mask_160x90.png"
-    _, st2, button2 = handlers["on_candidate"](radio["value"], st)
-    assert button2["interactive"] is True and button2["value"] != button["value"]
-    _, _, disabled = handlers["on_candidate"](None, st)
-    assert disabled["interactive"] is False
-    # Searching without a selection and uploading a new image both disable stale downloads.
-    assert handlers["do_search"](None, st, "soft", 0.0, 0.5, 5, 0.8, 1.25, 0.1, 6.0)[-1]["interactive"] is False
-    searched = handlers["do_search"](radio["value"], st, "soft", 0.0, 0.0, 5, 0.8, 1.25, 0.1, 6.0)
-    assert len(searched) == 5 and searched[0] and searched[-1]["interactive"] is False
-    stale = [dep.fn for dep in app.fns.values() if dep.fn is not None and dep.fn.__name__ == "<lambda>"]
-    assert stale and stale[0](image)["interactive"] is False
 
 
 def test_default_mode_is_exact_and_preselected(tmp_path, monkeypatch):
