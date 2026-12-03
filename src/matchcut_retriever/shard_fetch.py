@@ -220,9 +220,8 @@ def run(args, labels: dict, language_rows: dict, languages: set[str]) -> int:
         for attempt in range(1, args.retries + 1):
             _log_step(args.root, f"download_attempt_{attempt}", shard)
             try:
-                # Do not echo commands or external output into this module's logs.
-                success = subprocess.run(command, stdout=subprocess.DEVNULL,
-                                         stderr=subprocess.DEVNULL, check=False).returncode == 0
+                # Do not echo commands into this module's logs.
+                success = subprocess.run(command, check=False).returncode == 0
             except OSError:
                 success = False
             if success:
