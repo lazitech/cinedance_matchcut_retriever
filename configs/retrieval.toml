@@ -21,6 +21,15 @@ keep_no_speech = false
 hard_axis_ecc_threshold = 0.8
 hard_axis_margin_deg = 10.0
 
+[retrieval.appearance]
+structure_weight = 0.3
+face_weight = 0.3
+pool_keys = 150
+rows_per_key = 3
+face_score_threshold = 0.6
+face_missing_score = 0.5
+# Optional: face_model = "/path/to/face_detection_yunet_2023mar.onnx"
+
 [retrieval.levels.medium]
 min_scale = 0.8
 max_scale = 1.25

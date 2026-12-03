@@ -169,3 +169,31 @@ def test_query_preview_outlines_mask(tmp_path):
     assert preview.shape == (40, 60, 3)
     # The outline is drawn on the mask boundary; the prepared image itself was black.
     assert preview[10, 20:40].any() and not preview[0, 0].any()
+
+
+def test_pool_resolves_face_model_from_explicit_paths_and_records_status(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import matchcut_retriever.human_eval as human_eval
+    from matchcut_retriever.retrieval import RankedResults
+
+    out, _ = _seed_output(tmp_path)
+    mask = np.zeros((12, 16), np.uint8)
+    mask[2:10, 3:12] = 255
+    Image.fromarray(mask).save(out / "queries" / "q1" / "mask.png")
+    config = tmp_path / "paths.toml"
+    config.write_text("[paths]\nvideo_root='/v'\nmanifest_dir='/m'\nannotation_dir='/a'\n"
+                      "library_root='/unused'\nhf_cache='" + str(tmp_path / "cache") + "'\n")
+    monkeypatch.setattr(human_eval.Library, "load", lambda *args, **kwargs: SimpleNamespace(objects=[1]))
+    seen = []
+
+    def fake_rank(*args, **kwargs):
+        seen.append(kwargs["params"].face_model)
+        results = RankedResults()
+        results.appearance = "face: unavailable: missing model"
+        return results
+
+    monkeypatch.setattr(human_eval, "rank", fake_rank)
+    pool_results(out, config=config, library_root=tmp_path / "library", modes=("exact",))
+    assert seen == [str(tmp_path / "cache" / "opencv_zoo" / "face_detection_yunet_2023mar.onnx")]
+    rankings = json.loads((out / "rankings.json").read_text())
+    assert rankings["q1"]["exact"]["appearance"] == "face: unavailable: missing model"

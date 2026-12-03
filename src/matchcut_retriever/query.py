@@ -94,6 +94,14 @@ def query_warnings(mask, mode, limits, n_results):
     return warnings
 
 
+def resolve_face_model(config, paths):
+    """Resolve the optional YuNet default against the configured model cache."""
+    if config.face_model is None and paths is not None:
+        model = Path(paths.hf_cache) / "opencv_zoo" / "face_detection_yunet_2023mar.onnx"
+        return override_config(config, face_model=str(model))
+    return config
+
+
 def build_parser():
     parser = argparse.ArgumentParser(description="Rank library objects for a clicked query subject")
     parser.add_argument("--image", required=True)
@@ -104,6 +112,8 @@ def build_parser():
     parser.add_argument("--mask")
     parser.add_argument("--mode", choices=MATCH_MODES, default=None, help="match level (default: default_mode in the retrieval config)")
     parser.add_argument("--semantic", type=float, default=None)
+    parser.add_argument("--structure-weight", type=float, default=None)
+    parser.add_argument("--face-weight", type=float, default=None)
     parser.add_argument("--min-subject", type=float, default=None, help="minimum library subject saliency score (0 disables)")
     parser.add_argument("--languages", default=None, help="comma-separated spoken languages; empty disables the filter")
     parser.add_argument("--keep-no-speech", action="store_true", default=None, help="include clips without dialogue")
@@ -139,7 +149,7 @@ def main(argv=None):
         if args.config is not None or not args.library_root:
             raise
         paths = None
-    config = load_retrieval_config(args.retrieval_config)
+    config = resolve_face_model(load_retrieval_config(args.retrieval_config), paths)
     args.mode = args.mode or config.default_mode
     semantic =config.semantic_weight if args.semantic is None else float(args.semantic)
     if args.no_clip and semantic != 0.0:
@@ -167,7 +177,7 @@ def main(argv=None):
     if not args.no_clip:
         from .models import ClipEmbedder
         clip_vector = ClipEmbedder(device=args.device, cache_dir=(paths.hf_cache if paths else None)).embed_masked([prepared], [mask])[0]
-    config = override_config(config, min_scale=args.min_scale, max_scale=args.max_scale, max_translate_frac=args.max_translate, max_rot_deg=args.max_rot, coarse_n=args.coarse_n, hard_coarse_n=args.hard_coarse_n, coarse_method=args.coarse_method, pca_shortlist_factor=args.pca_shortlist_factor, workers=args.workers, k=args.k, semantic_weight=semantic, min_subject_score=args.min_subject, languages=args.languages, keep_no_speech=args.keep_no_speech, dedupe=args.dedupe)
+    config = override_config(config, min_scale=args.min_scale, max_scale=args.max_scale, max_translate_frac=args.max_translate, max_rot_deg=args.max_rot, coarse_n=args.coarse_n, hard_coarse_n=args.hard_coarse_n, coarse_method=args.coarse_method, pca_shortlist_factor=args.pca_shortlist_factor, workers=args.workers, k=args.k, semantic_weight=semantic, structure_weight=args.structure_weight, face_weight=args.face_weight, min_subject_score=args.min_subject, languages=args.languages, keep_no_speech=args.keep_no_speech, dedupe=args.dedupe)
     if args.library_root:
         library_root = Path(args.library_root)
     else:
@@ -185,9 +195,14 @@ def main(argv=None):
         "warnings": warnings,
         "parameters": {"mode": args.mode, "semantic_weight": semantic, "min_subject_score": config.min_subject_score, "languages": list(config.languages), "keep_no_speech": config.keep_no_speech, "dedupe": config.dedupe, "k": config.k, "coarse_n": config.coarse_n, "hard_coarse_n": config.hard_coarse_n, "coarse_method": config.coarse_method, "pca_shortlist_factor": config.pca_shortlist_factor, "workers": config.workers, "hard_axis_ecc_threshold": config.hard_axis_ecc_threshold, "hard_axis_margin_deg": config.hard_axis_margin_deg,"hard_limits": config.limits_for(args.mode).__dict__, "level_preset": config.level_for(args.mode).__dict__, "soft_params": config.soft_params.__dict__},
         "coarse_method": results.coarse_method, "subject_filter": results.subject_filter, "language_filter": results.language_filter,
+        "appearance": getattr(results, "appearance", "off"),
         "timings": results.timings,
         "results": [item.to_dict() for item in results],
     }
+    payload["parameters"].update(structure_weight=config.structure_weight, face_weight=config.face_weight,
+                                 pool_keys=config.pool_keys, rows_per_key=config.rows_per_key,
+                                 face_score_threshold=config.face_score_threshold,
+                                 face_missing_score=config.face_missing_score, face_model=config.face_model)
     (out / "results.json").write_text(json.dumps(payload, indent=2, allow_nan=False))
     return 0
 

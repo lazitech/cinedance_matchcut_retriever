@@ -10,7 +10,7 @@ import numpy as np
 from PIL import Image
 
 from .framing import prepare_image
-from .query import _candidate_preview
+from .query import _candidate_preview, resolve_face_model
 from .retrieval import Library, QueryObject, rank
 from .retrieval_config import MATCH_MODES, load_retrieval_config, override_config
 from dataclasses import replace
@@ -89,10 +89,17 @@ def pool_results(out, config=None, library_root=None, retrieval_config=None, k=1
     if any(mode not in MATCH_MODES for mode in modes):
         raise ValueError("modes must contain only soft, medium, hard, exact")
     out = Path(out); qman = _read_json(out / "queries.json", {}); queries = qman.get("queries", [])
+    from .config import load_paths
+    try:
+        paths = load_paths(config)
+    except FileNotFoundError:
+        if config is not None or library_root is None:
+            raise
+        paths = None
     if library_root is None:
-        from .config import load_paths
-        library_root = load_paths(config).library_root
-    lib = Library.load(library_root, preload=preload); rc = load_retrieval_config(retrieval_config)
+        library_root = paths.library_root
+    lib = Library.load(library_root, preload=preload)
+    rc = resolve_face_model(load_retrieval_config(retrieval_config), paths)
     rankings = {}; items_manifest = {}
     for q in queries:
         qid = q["id"]; qdir = out / "queries" / qid; prepared = np.asarray(Image.open(qdir / "prepared.png").convert("RGB")); mask = np.asarray(Image.open(qdir / "mask.png").convert("L")) > 0
@@ -120,7 +127,7 @@ def pool_results(out, config=None, library_root=None, retrieval_config=None, k=1
                 if len(eligible) >= int(k) or coarse_n >= len(lib.objects):
                     break
             filtered = eligible[:int(k)]
-            rankings[qid][mode] = {"results": [r.to_dict() for r in filtered], "timings": dict(getattr(results, "timings", {})), "elapsed_s": time.perf_counter() - started, "excluded_count": excluded_count, "coarse_sizes": coarse_sizes}
+            rankings[qid][mode] = {"results": [r.to_dict() for r in filtered], "timings": dict(getattr(results, "timings", {})), "appearance": getattr(results, "appearance", "off"), "elapsed_s": time.perf_counter() - started, "excluded_count": excluded_count, "coarse_sizes": coarse_sizes}
             for r in filtered: pooled[(r.clip_id, int(r.shot_no), int(r.object_id))] = r
         rng = np.random.default_rng(int(seed)); keys = list(pooled); rng.shuffle(keys); entries = []
         for idx, key in enumerate(keys):

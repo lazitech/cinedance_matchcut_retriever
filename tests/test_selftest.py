@@ -75,6 +75,7 @@ def test_summarize_records_recall_arithmetic():
     ]
     for record in records:
         record["level_presets"] = {"soft": {"cost_weight": 0.1}}
+        record["appearance_weights"] = {"structure_weight": 0.0, "face_weight": 0.0}
     summary = summarize_records(records)
     entry = summary["modes"]["gt"]["soft"]
     assert entry["n"] == 3
@@ -100,6 +101,26 @@ def test_end_to_end_resume_and_shards(tmp_path):
     sh_summary = json.loads((shards / "summary.json").read_text())
     assert sh_summary["n"] == result["n"]
     assert sh_summary["modes"]["gt"]["soft"]["recall"] == result["modes"]["gt"]["soft"]["recall"]
+
+
+def test_appearance_weights_recorded_and_resume_rejects_mismatch(tmp_path):
+    root = _build(tmp_path / "lib")
+    out = tmp_path / "out"
+    kwargs = dict(n=0, mask_source="gt", modes=("soft",), workers=1)
+    summary = run_selftest(root, out, **kwargs)
+    assert summary["appearance_weights"] == {"structure_weight": 0.0, "face_weight": 0.0}
+    with pytest.raises(ValueError, match="appearance weights"):
+        run_selftest(root, out, structure_weight=0.2, **kwargs)
+
+
+def test_face_weight_without_local_config_is_unavailable_without_crashing(tmp_path, monkeypatch):
+    root = _build(tmp_path / "lib")
+    monkeypatch.setenv("MCR_CONFIG", str(tmp_path / "missing.toml"))
+    summary = run_selftest(root, tmp_path / "out", n=1, mask_source="gt", modes=("exact",),
+                           workers=1, face_weight=0.3)
+    assert summary["n"] == 1
+    assert summary["appearance_weights"]["face_weight"] == 0.3
+    assert not summary["failures"]
 
 
 def test_sampling_respects_language_filter(tmp_path):
