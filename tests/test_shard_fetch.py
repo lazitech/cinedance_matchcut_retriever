@@ -112,6 +112,51 @@ def test_size_mismatch_is_problem(dataset, monkeypatch):
     assert (root / "manifest" / (tar.name + ".incomplete.tsv")).exists()
 
 
+@pytest.mark.parametrize("damage", ["short_header", "bad_checksum", "short_data",
+                                    "missing_end", "short_end", "nonzero_end"])
+def test_corrupt_archive_is_incomplete_and_preserved(dataset, damage):
+    root, labels, languages = dataset
+    tar = root / "video" / "cinedance-video-part0016.tar"
+    # Each four-byte member occupies one 512-byte header and one data block.
+    make_tar(tar, [("live.mp4", b"live"), ("mixed.mp4", b"mix!")])
+    data = bytearray(tar.read_bytes())
+    if damage == "short_header":
+        data = data[:1024 + 100]
+    elif damage == "bad_checksum":
+        data[1024 + 148] ^= 1
+    elif damage == "short_data":
+        data = data[:1536 + 2]
+    elif damage == "missing_end":
+        data = data[:2048]
+    elif damage == "short_end":
+        data = data[:2048 + 512]
+    else:
+        data[2048 + 512] = 1
+    tar.write_bytes(data)
+
+    assert shard_fetch.main(split_args(root, labels, languages, tar, "--delete-tar")) == 4
+    assert tar.exists()
+    assert (root / "video_live/live.mp4").read_bytes() == b"live"
+    assert (root / "manifest" / (tar.name + ".incomplete.tsv")).exists()
+    assert not (root / "manifest" / (tar.name + ".tsv")).exists()
+    assert not list(root.rglob("*.part"))
+
+
+@pytest.mark.parametrize("record_padding", [True, False])
+def test_valid_archive_end_is_complete(dataset, record_padding):
+    root, labels, languages = dataset
+    tar = root / "video" / "cinedance-video-part0016.tar"
+    make_tar(tar, [("live.mp4", b"live"), ("mixed.mp4", b"mix!")])
+    assert tar.stat().st_size == 10240
+    if not record_padding:
+        # Two zero blocks suffice even without a full 10240-byte record.
+        tar.write_bytes(tar.read_bytes()[:2048 + 1024])
+    assert shard_fetch.main(split_args(root, labels, languages, tar, "--delete-tar")) == 0
+    assert not tar.exists()
+    assert (root / "manifest" / (tar.name + ".tsv")).exists()
+    assert not (root / "manifest" / (tar.name + ".incomplete.tsv")).exists()
+
+
 def test_floor_removes_tar_and_partial_file(dataset, monkeypatch):
     root, labels, languages = dataset
     tar = root / "video" / "cinedance-video-part0016.tar"

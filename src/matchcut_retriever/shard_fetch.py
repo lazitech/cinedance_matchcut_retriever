@@ -157,6 +157,15 @@ def split_tar(tar_path: Path, root: Path, labels: dict, language_rows: dict,
                 result.counts[label or "missing_label", reason] += 1
                 if floor:
                     break
+            if not floor:
+                # tarfile can silently treat a damaged later header as EOF.
+                # Recheck just the two end blocks at the last member's end;
+                # additional zero padding to a GNU TAR record is valid.
+                with tar_path.open("rb") as source:
+                    source.seek(archive.offset)
+                    end_blocks = bytes(2 * tarfile.BLOCKSIZE)
+                    if source.read(len(end_blocks)) != end_blocks:
+                        raise tarfile.ReadError("Missing or invalid TAR end-of-archive blocks")
     except (OSError, tarfile.TarError):
         result.problems += 1
         result.counts["tar", "read_problem"] += 1
