@@ -47,6 +47,58 @@ def cut_shot_clip(source, start_s: float, end_s: float, target, error_out=None) 
 
 
 MASK_EXPORT_MAX_AGE_S = 4 * 3600
+# Gradio's cache holds both uploaded query images and copies of played source clips.
+# Uploads must outlive a long-open page, so the cache sweep keeps files for a day, while
+# the large clip copies are pruned separately after a few hours.
+GRADIO_CACHE_MAX_AGE_S = 24 * 3600
+VIDEO_CACHE_MAX_AGE_S = 4 * 3600
+_VIDEO_SUFFIXES = {".mp4", ".webm", ".mov", ".mkv", ".m4v"}
+EXPIRED_UPLOAD_MESSAGE = ("The uploaded image is no longer on the server (it expired or the app restarted). "
+                          "Please upload it again.")
+
+
+def prune_cached_videos(temp_dir: str | os.PathLike | None, max_age_s: float = VIDEO_CACHE_MAX_AGE_S) -> int:
+    """Delete video copies in Gradio's cache (``<temp_dir>/<hash>/<file>``) older than ``max_age_s``."""
+    import time
+
+    if not temp_dir:
+        return 0
+    root = Path(temp_dir)
+    if not root.is_dir():
+        return 0
+    cutoff = time.time() - max_age_s
+    removed = 0
+    for path in root.glob("*/*"):
+        try:
+            if path.suffix.lower() in _VIDEO_SUFFIXES and path.is_file() and path.stat().st_mtime < cutoff:
+                path.unlink()
+                removed += 1
+                try:
+                    path.parent.rmdir()
+                except OSError:
+                    pass
+        except FileNotFoundError:
+            pass
+    return removed
+
+
+def _query_image_component(gr, **kwargs):
+    """``gr.Image`` that reports an expired upload clearly instead of a preprocessing traceback.
+
+    The wrapper is set on the instance (not a subclass) so the frontend still renders the
+    stock Image component. ``gr.Error`` is re-raised by Gradio as a user-facing toast.
+    """
+    component = gr.Image(**kwargs)
+    original = component.preprocess
+
+    def preprocess(payload):
+        try:
+            return original(payload)
+        except FileNotFoundError as exc:
+            raise gr.Error(EXPIRED_UPLOAD_MESSAGE) from exc
+
+    component.preprocess = preprocess
+    return component
 
 
 def resize_mask(mask: np.ndarray, shape) -> np.ndarray:
@@ -299,6 +351,8 @@ class QueryEngine:
                 pass
             os.symlink(source, temp)
             os.replace(temp, link)
+        # Gradio copies the served clip into its cache; keep those copies short-lived.
+        prune_cached_videos(os.environ.get("GRADIO_TEMP_DIR"))
         return str(link), frame_idx
 
     @property
@@ -432,12 +486,13 @@ def build_app(engine: QueryEngine | None = None, **engine_kwargs):
     cfg = engine.config
     language_label = ("English-language clips only" if not cfg.languages or cfg.languages == ("en",)
                       else f"Only clips in: {', '.join(cfg.languages)}")
-    # Gradio copies every served file (full source clips are tens of MB) into its cache;
-    # drop copies older than 4 h every 30 min so the cache cannot grow without bound.
-    with gr.Blocks(title="Match-Cut Retriever", delete_cache=(1800, 4 * 3600)) as app:
+    # Gradio copies uploads and every served file into its cache. Sweep it every 30 min,
+    # keeping files for a day so an upload survives a long-open page; the large source-clip
+    # copies are pruned after VIDEO_CACHE_MAX_AGE_S by prune_cached_videos.
+    with gr.Blocks(title="Match-Cut Retriever", delete_cache=(1800, GRADIO_CACHE_MAX_AGE_S)) as app:
         gr.Markdown("# CineDance Match-Cut Retriever\nUpload an image and click a subject to search matching shots.")
         with gr.Row():
-            image = gr.Image(label="Query image", type="numpy")
+            image = _query_image_component(gr, label="Query image", type="numpy")
             prepared_view = gr.Image(label="Prepared image / selected mask", type="numpy", interactive=False)
         candidates = gr.Radio(label="SAM candidates", choices=[], value=None)
         query_mask_btn = gr.DownloadButton("Download query mask (PNG, uploaded-image size)", value=None, interactive=False)

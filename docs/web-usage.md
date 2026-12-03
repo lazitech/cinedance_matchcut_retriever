@@ -41,5 +41,6 @@
 - medium / hard / exact 结果比 K 少很正常，说明在这个范围内能对上的片段就这么多；可以放宽 *Transform limits*，或者换低一档。
 - `cost` 越小说明需要的移动 / 缩放 / 旋转越少；想要尽量"原地"的转场，用 hard 或 exact。
 - 想换一个主体：直接在图上另点一处，再点 Search。
+- 如果点选图片后弹出 "uploaded image is no longer on the server"，说明图片已过期（上传超过 24 小时，或网站重启过），重新上传一次即可。
 - 同一时间只处理一个搜索，几个人同时用时会排队。
 - 镜头内容来自 CineDance 数据集（CC-BY-NC-SA，仅限非商业用途），请不要把截图或视频片段公开传播。

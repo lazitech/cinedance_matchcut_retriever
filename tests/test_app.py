@@ -508,3 +508,29 @@ def test_default_mode_is_exact_and_preselected(tmp_path, monkeypatch):
     app = build_app(engine)
     sliders = [block for block in app.blocks.values() if isinstance(block, gr.Slider) and block.label == "Maximum scale"]
     assert sliders[0].value == 1.25 and sliders[0].interactive is True
+
+
+def test_expired_upload_reports_a_clear_error(tmp_path):
+    import gradio as gr
+    import pytest
+    from gradio.data_classes import FileData
+
+    component = app_module._query_image_component(gr, label="Query image", type="numpy")
+    assert type(component) is gr.Image
+    missing = FileData(path=str(tmp_path / "gone.png"), orig_name="gone.png")
+    with pytest.raises(gr.Error, match="upload it again"):
+        component.preprocess(gr.components.image.ImageData(**missing.model_dump()))
+
+
+def test_prune_cached_videos_keeps_uploads_and_recent_clips(tmp_path):
+    import os, time
+    old, new, upload = tmp_path / "a" / "x.mp4", tmp_path / "b" / "y.mp4", tmp_path / "c" / "q.png"
+    for path in (old, new, upload):
+        path.parent.mkdir(); path.write_bytes(b"0")
+    stale = time.time() - app_module.VIDEO_CACHE_MAX_AGE_S - 60
+    os.utime(old, (stale, stale)); os.utime(upload, (stale, stale))
+    assert app_module.prune_cached_videos(tmp_path) == 1
+    assert not old.exists() and not old.parent.exists()
+    assert new.exists() and upload.exists()
+    assert app_module.prune_cached_videos(None) == 0
+    assert app_module.GRADIO_CACHE_MAX_AGE_S == 24 * 3600
