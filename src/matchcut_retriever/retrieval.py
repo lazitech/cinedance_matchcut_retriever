@@ -156,7 +156,8 @@ class Library:
     def __init__(self, root: Path, objects: pd.DataFrame, masks_bin, shape_fp, clip_emb, meta, keyframes, shots,
                  shape_pca=None, pca_basis=None, pca_status="absent", pca_status_reason=None,
                  subject_score=None, subject_status="absent", subject_status_reason=None,
-                 clip_language=None, language_status="absent", language_status_reason=None):
+                 clip_language=None, language_status="absent", language_status_reason=None,
+                 keyframe_present=None):
         self.root = Path(root)
         self.objects = objects.reset_index(drop=True)
         self.masks_bin = masks_bin
@@ -164,6 +165,9 @@ class Library:
         self.clip_emb = clip_emb
         self.meta = meta
         self.keyframes = keyframes
+        self.keyframe_present = (self.objects.keyframe_id.isin(keyframes.keyframe_id).to_numpy(dtype=bool)
+                                 if keyframe_present is None else keyframe_present)
+        self.keyframe_present.flags.writeable = False
         self.shots = shots
         self.shape_pca = shape_pca
         self.pca_basis = pca_basis
@@ -238,6 +242,11 @@ class Library:
             if len(ends) and (np.any(objects.mask_offset.to_numpy(dtype=np.int64) < 0) or np.max(ends) > len(masks_bin)):
                 raise ValueError("mask offsets exceed masks.bin")
         keyframes = read_parquet_buffered(root / "keyframes.parquet")
+        # The object index may still contain clips whose keyframe index was
+        # pruned. One vectorized membership scan costs one byte per object.
+        keyframe_present = objects.keyframe_id.isin(keyframes.keyframe_id).to_numpy(dtype=bool)
+        LOGGER.info("keyframe index excludes %d of %d objects without a keyframe",
+                    n - int(np.count_nonzero(keyframe_present)), n)
         shots_path = root / "shots.parquet"
         shots = read_parquet_buffered(shots_path) if shots_path.is_file() else pd.DataFrame(columns=["clip_id", "shot_no", "start_s", "end_s"])
         shape_pca = basis = None
@@ -293,7 +302,7 @@ class Library:
         labels, language_status, language_reason = read_clip_languages(root, objects.clip_id)
         return cls(root, objects, masks_bin, shape_fp, clip_emb, meta, keyframes, shots,
                    shape_pca, basis, pca_status, pca_reason, subject_score, subject_status, subject_reason,
-                   labels, language_status, language_reason)
+                   labels, language_status, language_reason, keyframe_present=keyframe_present)
 
     def language_mask(self, languages, keep_no_speech=False) -> np.ndarray:
         """Cache vectorized membership for each configured language filter."""
@@ -613,6 +622,7 @@ def rank(library: Library, query: QueryObject, mode: str = "soft", semantic_weig
     else:
         survivor_ids = np.arange(len(library.objects), dtype=np.int64)
         prefilter_time = 0.0
+    survivor_ids = survivor_ids[library.keyframe_present[survivor_ids]]
     if subject_filter == "applied":
         survivor_ids = survivor_ids[np.asarray(library.subject_score[survivor_ids]) >= subject_threshold]
     if config.languages and library.language_status == "valid":

@@ -38,6 +38,15 @@ def _font(size=20):
     return ImageFont.load_default()
 
 
+def _candidate_image(library, result, candidate_mask):
+    """Load a keyframe or use a neutral image in its analysis dimensions."""
+    try:
+        with Image.open(library.keyframe_path(result.keyframe_id)) as image:
+            return np.asarray(image.convert("RGB"))
+    except (KeyError, OSError, ValueError):
+        return np.full((*candidate_mask.shape, 3), 128, dtype=np.uint8)
+
+
 def result_panel(library, prepared, query_mask, result) -> np.ndarray:
     """Render one candidate keyframe above its aligned overlay.
 
@@ -45,8 +54,8 @@ def result_panel(library, prepared, query_mask, result) -> np.ndarray:
     tool.  It deliberately contains no captions so callers can choose whether
     metadata is appropriate for their audience.
     """
-    candidate = np.asarray(Image.open(library.keyframe_path(result.keyframe_id)).convert("RGB"))
     candidate_mask = np.asarray(library.mask(result.object_id), dtype=bool)
+    candidate = _candidate_image(library, result, candidate_mask)
     query = np.asarray(prepared, dtype=np.uint8)
     query_mask = np.asarray(query_mask, dtype=bool)
     if query.ndim != 3 or query_mask.shape != query.shape[:2]:
@@ -88,8 +97,8 @@ def render_results(query_image, query_mask, results, library, out_path):
     labels = []
     for rank, result in enumerate(results, 1):
         y0 = 20 + (rank - 1) * (panel_h + 62)
-        candidate = np.asarray(Image.open(library.keyframe_path(result.keyframe_id)).convert("RGB"))
         candidate_mask = library.mask(result.object_id)
+        candidate = _candidate_image(library, result, candidate_mask)
         candidate_panel = _fit(_outline(candidate, candidate_mask, (255, 170, 40)), (panel_w, panel_h))
         query_wh = (query.shape[1], query.shape[0])
         cover = cover_fit_matrix((candidate.shape[1], candidate.shape[0]), query_wh)
