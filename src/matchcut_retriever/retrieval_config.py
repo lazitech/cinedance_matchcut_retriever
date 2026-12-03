@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import tomllib
+import math
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 
@@ -47,6 +48,13 @@ class RetrievalConfig:
     workers: int = 8
     k: int = 60
     semantic_weight: float = 0.0
+    structure_weight: float = 0.3
+    face_weight: float = 0.3
+    pool_keys: int = 150
+    rows_per_key: int = 3
+    face_score_threshold: float = 0.6
+    face_missing_score: float = 0.5
+    face_model: str | None = None
     hard_axis_ecc_threshold: float = 0.8
     # Principal-axis estimates are noisy (several degrees under small edits),
     # so the axis exclusion only drops candidates beyond max_rot_deg + margin.
@@ -90,6 +98,23 @@ class RetrievalConfig:
         object.__setattr__(self, "default_mode", default_mode)
         object.__setattr__(self, "coarse_method", method)
         object.__setattr__(self, "pca_shortlist_factor", int(self.pca_shortlist_factor))
+        for name in ("pool_keys", "rows_per_key"):
+            value = getattr(self, name)
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                raise ValueError(f"{name} must be an integer >= 1") from None
+            if isinstance(value, bool) or not math.isfinite(number) or not number.is_integer() or number < 1:
+                raise ValueError(f"{name} must be an integer >= 1")
+            object.__setattr__(self, name, int(number))
+        for name in ("structure_weight", "face_weight", "face_score_threshold", "face_missing_score"):
+            try:
+                number = float(getattr(self, name))
+            except (TypeError, ValueError):
+                raise ValueError(f"{name} must be finite and nonnegative") from None
+            if not math.isfinite(number) or number < 0 or (name.startswith("face_") and name not in ("face_weight",) and number > 1):
+                raise ValueError(f"{name} must be finite and " + ("between 0 and 1" if name in ("face_score_threshold", "face_missing_score") else "nonnegative"))
+            object.__setattr__(self, name, number)
         object.__setattr__(self, "min_subject_score", float(self.min_subject_score))
         languages = self.languages.split(",") if isinstance(self.languages, str) else self.languages
         object.__setattr__(self, "languages", tuple(str(lang).strip().lower() for lang in languages if str(lang).strip()))
@@ -153,6 +178,7 @@ def load_retrieval_config(path: str | Path | None = None) -> RetrievalConfig:
     factor = int(values.get("pca_shortlist_factor", 20))
     if factor < 1:
         raise ValueError("pca_shortlist_factor must be >= 1")
+    appearance = values.get("appearance", {})
     return RetrievalConfig(
         hard_limits=hard,
         _hard_limit_overrides=explicit_limits,
@@ -163,6 +189,13 @@ def load_retrieval_config(path: str | Path | None = None) -> RetrievalConfig:
         workers=max(1, int(values.get("workers", 8))),
         k=max(1, int(values.get("k", 60))),
         semantic_weight=float(values.get("semantic_weight", 0.0)),
+        structure_weight=float(appearance.get("structure_weight", 0.3)),
+        face_weight=float(appearance.get("face_weight", 0.3)),
+        pool_keys=appearance.get("pool_keys", 150),
+        rows_per_key=appearance.get("rows_per_key", 3),
+        face_score_threshold=float(appearance.get("face_score_threshold", 0.6)),
+        face_missing_score=float(appearance.get("face_missing_score", 0.5)),
+        face_model=appearance.get("face_model"),
         hard_axis_ecc_threshold=float(values.get("hard_axis_ecc_threshold", 0.8)),
         hard_axis_margin_deg=max(0.0, float(values.get("hard_axis_margin_deg", 10.0))),
         coarse_method=method,
@@ -185,7 +218,7 @@ def override_config(config: RetrievalConfig, **kwargs) -> RetrievalConfig:
         hard = replace(hard, **hard_updates)
     if soft_updates:
         soft = replace(soft, **soft_updates)
-    updates = {name: kwargs[name] for name in ("coarse_n", "hard_coarse_n", "workers", "k", "semantic_weight", "hard_axis_ecc_threshold", "hard_axis_margin_deg", "coarse_method", "pca_shortlist_factor", "min_subject_score", "languages", "keep_no_speech", "dedupe") if kwargs.get(name) is not None}
+    updates = {name: kwargs[name] for name in ("coarse_n", "hard_coarse_n", "workers", "k", "semantic_weight", "hard_axis_ecc_threshold", "hard_axis_margin_deg", "coarse_method", "pca_shortlist_factor", "min_subject_score", "languages", "keep_no_speech", "dedupe", "structure_weight", "face_weight", "pool_keys", "rows_per_key", "face_score_threshold", "face_missing_score", "face_model") if kwargs.get(name) is not None}
     if "coarse_method" in updates:
         updates["coarse_method"] = str(updates["coarse_method"]).lower()
         if updates["coarse_method"] not in {"auto", "exact", "pca"}:

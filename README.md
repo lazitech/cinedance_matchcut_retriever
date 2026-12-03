@@ -108,6 +108,45 @@ PYTHONPATH=src .venv/bin/python -m matchcut_retriever.query --image image.jpg --
 
 The self-test defaults to `--modes soft,medium` and accepts any of the four names.
 
+## Appearance rerank
+
+After geometric and semantic scoring, the optional appearance stage compares aligned
+interior grayscale gradient-orientation histograms and, when the query subject contains
+a face, the face's screen-space orientation. The structure descriptor resizes the masked
+region to 64×64, builds magnitude-weighted unsigned gradient histograms with eight bins
+in each of a 4×4 grid of cells, and L2-normalizes each cell. The weighted structure similarity and face
+term are added to the existing score. `[retrieval.appearance]` in `configs/retrieval.toml`
+sets both weights to 0.3 by default; use the app sliders or query CLI flags
+`--structure-weight` and `--face-weight` to change them. Setting both to zero disables
+the stage and retains the original ranking without loading candidate keyframes.
+
+When either weight is nonzero, the stage considers only the top `pool_keys` distinct
+deduplication keys (default 150), retaining at most `rows_per_key` (default 3) rows per
+key, selected by the existing score. Results outside this pool cannot be returned. The
+pool is reranked, deduplicated and truncated to K. The face term uses OpenCV YuNet at
+`<paths.hf_cache>/opencv_zoo/face_detection_yunet_2023mar.onnx`; set `face_model` in
+the appearance table to override the path. If the detector or model is unavailable,
+the face term is disabled and the structure term remains available. The score threshold
+and missing-face score default to 0.6 and 0.5 respectively and are configurable there.
+The self-test instead defaults both appearance weights to zero; its corresponding CLI
+flags opt in and are recorded in the compatibility context for resume and merge.
+
+The region is the union of the query and aligned candidate masks, dilated by 3%
+of its bounding-box size. Histograms retain cell positions, and their cosine is
+clamped to [0, 1]; flat images provide no gradient evidence. Results expose
+`structure_sim`, `face_term`, both face yaws, an `appearance` status and
+`timings.appearance_s`. No query face disables the face term; a candidate without
+a face receives `face_missing_score` when the query has a face.
+
+CPU-only synthetic benchmark: run
+`PYTHONPATH=src .venv/bin/python scripts/benchmark_appearance.py`.
+On a local AMD Ryzen AI 7 H 450 with eight spawned workers, 450 rows (150 keys × 3,
+640×360 synthetic JPEGs) took 1.371 s including pool startup and a median 0.490 s
+over three warm runs. This measures the structure stage only, excludes fixture
+generation, and uses identical synthetic images at distinct paths. Real-image
+quality, YuNet inference cost, and the server's ≤3 s combined-stage target remain
+to be measured with real data and the model.
+
 ## Result merging
 
 Results are sorted by final score and merged so that each source clip appears once (its

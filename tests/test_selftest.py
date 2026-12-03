@@ -75,6 +75,10 @@ def test_summarize_records_recall_arithmetic():
     ]
     for record in records:
         record["level_presets"] = {"soft": {"cost_weight": 0.1}}
+        record["appearance_weights"] = {"structure_weight": 0.0, "face_weight": 0.0}
+        record["appearance_config"] = {"structure_weight": 0.0, "face_weight": 0.0,
+            "pool_keys": 150, "rows_per_key": 3, "face_score_threshold": 0.6,
+            "face_missing_score": 0.5, "face_model": None}
     summary = summarize_records(records)
     entry = summary["modes"]["gt"]["soft"]
     assert entry["n"] == 3
@@ -100,6 +104,68 @@ def test_end_to_end_resume_and_shards(tmp_path):
     sh_summary = json.loads((shards / "summary.json").read_text())
     assert sh_summary["n"] == result["n"]
     assert sh_summary["modes"]["gt"]["soft"]["recall"] == result["modes"]["gt"]["soft"]["recall"]
+
+
+def test_appearance_weights_recorded_and_resume_rejects_mismatch(tmp_path):
+    root = _build(tmp_path / "lib")
+    out = tmp_path / "out"
+    kwargs = dict(n=0, mask_source="gt", modes=("soft",), workers=1)
+    summary = run_selftest(root, out, **kwargs)
+    assert summary["appearance_weights"] == {"structure_weight": 0.0, "face_weight": 0.0}
+    with pytest.raises(ValueError, match="appearance weights"):
+        run_selftest(root, out, structure_weight=0.2, **kwargs)
+
+
+def test_face_weight_without_local_config_is_unavailable_without_crashing(tmp_path, monkeypatch):
+    root = _build(tmp_path / "lib")
+    monkeypatch.setenv("MCR_CONFIG", str(tmp_path / "missing.toml"))
+    summary = run_selftest(root, tmp_path / "out", n=1, mask_source="gt", modes=("exact",),
+                           workers=1, face_weight=0.3)
+    assert summary["n"] == 1
+    assert summary["appearance_weights"]["face_weight"] == 0.3
+    assert not summary["failures"]
+
+
+def test_appearance_config_recorded_and_pool_change_rejected_on_resume_and_merge(tmp_path, monkeypatch):
+    root = _build(tmp_path / "lib")
+    monkeypatch.setenv("MCR_CONFIG", str(tmp_path / "missing.toml"))
+    config = tmp_path / "retrieval.toml"
+    config.write_text('[retrieval.appearance]\npool_keys = 1\nface_model = "model-a.onnx"\n')
+    kwargs = dict(n=2, mask_source="gt", modes=("exact",), workers=1,
+                  retrieval_config=config)
+    out = tmp_path / "out"
+    summary = run_selftest(root, out, **kwargs)
+    expected = {"structure_weight": 0.0, "face_weight": 0.0, "pool_keys": 1,
+                "rows_per_key": 3, "face_score_threshold": .6, "face_missing_score": .5,
+                "face_model": "model-a.onnx"}
+    assert summary["appearance_config"] == expected
+    record_path = out / "records.jsonl"
+    before = record_path.read_text()
+    records = [json.loads(line) for line in before.splitlines()]
+    assert all(record["appearance_config"] == expected for record in records)
+
+    config.write_text('[retrieval.appearance]\npool_keys = 2\nface_model = "model-a.onnx"\n')
+    with pytest.raises(ValueError, match="appearance configuration"):
+        run_selftest(root, out, **kwargs)
+    assert record_path.read_text() == before
+
+    records[1]["appearance_config"]["pool_keys"] = 2
+    record_path.write_text("".join(json.dumps(record) + "\n" for record in records))
+    with pytest.raises(ValueError, match="Cannot merge.*appearance configuration"):
+        main(["--out", str(out), "--summarize-only"])
+
+
+def test_selftest_records_resolved_face_model_even_when_face_weight_zero(tmp_path, monkeypatch):
+    root = _build(tmp_path / "lib")
+    cache = tmp_path / "cache"
+    local = tmp_path / "local.toml"
+    local.write_text('[paths]\n' + ''.join(f'{name} = "{tmp_path}"\n' for name in
+        ("video_root", "manifest_dir", "annotation_dir", "library_root"))
+        + f'hf_cache = "{cache}"\n')
+    summary = run_selftest(root, tmp_path / "out", n=0, mask_source="gt", modes=("exact",),
+                           workers=1, config_path=local)
+    assert summary["appearance_config"]["face_model"] == str(
+        cache / "opencv_zoo" / "face_detection_yunet_2023mar.onnx")
 
 
 def test_sampling_respects_language_filter(tmp_path):
@@ -209,6 +275,45 @@ def test_empty_sample_summary_still_guards_candidate_pool(tmp_path):
     with pytest.raises(ValueError, match="Cannot resume.*candidate pool fingerprint"):
         run_selftest(root, out, **kwargs)
     assert (out / "summary.json").read_text() == before
+
+
+def test_pruned_keyframe_changes_selftest_pool_and_rejects_resume_and_merge(tmp_path):
+    import pandas as pd
+
+    root = _build(tmp_path / "lib")
+    out = tmp_path / "original"
+    kwargs = dict(n=100, seed=1, mask_source="gt", modes=("exact",), k_max=5,
+                  device="cpu", workers=1, min_subject_score=0, languages=())
+    first = run_selftest(root, out, **kwargs)
+    records_path = out / "records.jsonl"
+    original_records_text = records_path.read_text()
+    original_records = [json.loads(line) for line in original_records_text.splitlines()]
+    original_summary_text = (out / "summary.json").read_text()
+
+    keyframes_path = root / "keyframes.parquet"
+    keyframes = pd.read_parquet(keyframes_path)
+    removed_id = keyframes.iloc[0].keyframe_id
+    assert any(record["keyframe_id"] == removed_id for record in original_records)
+    keyframes.iloc[1:].to_parquet(keyframes_path, index=False)
+    with pytest.raises(ValueError, match="Cannot resume.*candidate pool fingerprint"):
+        run_selftest(root, out, **kwargs)
+    assert records_path.read_text() == original_records_text
+    assert (out / "summary.json").read_text() == original_summary_text
+
+    fresh_out = tmp_path / "fresh"
+    fresh = run_selftest(root, fresh_out, **kwargs)
+    fresh_records = [json.loads(line) for line in (fresh_out / "records.jsonl").read_text().splitlines()]
+    objects = pd.read_parquet(root / "objects.parquet")
+    expected_ids = set(objects.loc[objects.keyframe_id.isin(keyframes.iloc[1:].keyframe_id), "object_id"])
+    assert {record["object_id"] for record in fresh_records} == expected_ids
+    assert all(record["keyframe_id"] != removed_id for record in fresh_records)
+    assert fresh["eligible_pool_size"] == len(expected_ids) < first["eligible_pool_size"]
+    assert fresh["eligible_pool_fingerprint"] != first["eligible_pool_fingerprint"]
+    assert all(record["eligible_pool_fingerprint"] == fresh["eligible_pool_fingerprint"]
+               for record in fresh_records)
+    assert not fresh["failures"]
+    with pytest.raises(ValueError, match="Cannot merge.*candidate pool fingerprints"):
+        summarize_records(original_records + fresh_records)
 
 
 def test_merge_rejects_shard_without_pool_fingerprint():

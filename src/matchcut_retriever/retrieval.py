@@ -45,12 +45,13 @@ LOGGER = logging.getLogger(__name__)
 class RankedResults(list):
     """List of :class:`Result` objects with coarse/rerank timing metadata."""
 
-    def __init__(self, values=(), timings=None, coarse_method="exact", subject_filter="off", language_filter="off"):
+    def __init__(self, values=(), timings=None, coarse_method="exact", subject_filter="off", language_filter="off", appearance="off"):
         super().__init__(values)
         self.timings = timings or {}
         self.coarse_method = coarse_method
         self.subject_filter = subject_filter
         self.language_filter = language_filter
+        self.appearance = appearance
 
 
 @dataclass(frozen=True)
@@ -105,6 +106,10 @@ class Result:
     mode: str
     subject_score: float | None = None
     clip_lang: str | None = None
+    structure_sim: float | None = None
+    face_term: float | None = None
+    query_face_yaw: float | None = None
+    candidate_face_yaw: float | None = None
 
     @property
     def scale(self) -> float:
@@ -151,7 +156,8 @@ class Library:
     def __init__(self, root: Path, objects: pd.DataFrame, masks_bin, shape_fp, clip_emb, meta, keyframes, shots,
                  shape_pca=None, pca_basis=None, pca_status="absent", pca_status_reason=None,
                  subject_score=None, subject_status="absent", subject_status_reason=None,
-                 clip_language=None, language_status="absent", language_status_reason=None):
+                 clip_language=None, language_status="absent", language_status_reason=None,
+                 keyframe_present=None):
         self.root = Path(root)
         self.objects = objects.reset_index(drop=True)
         self.masks_bin = masks_bin
@@ -159,6 +165,9 @@ class Library:
         self.clip_emb = clip_emb
         self.meta = meta
         self.keyframes = keyframes
+        self.keyframe_present = (self.objects.keyframe_id.isin(keyframes.keyframe_id).to_numpy(dtype=bool)
+                                 if keyframe_present is None else keyframe_present)
+        self.keyframe_present.flags.writeable = False
         self.shots = shots
         self.shape_pca = shape_pca
         self.pca_basis = pca_basis
@@ -233,6 +242,11 @@ class Library:
             if len(ends) and (np.any(objects.mask_offset.to_numpy(dtype=np.int64) < 0) or np.max(ends) > len(masks_bin)):
                 raise ValueError("mask offsets exceed masks.bin")
         keyframes = read_parquet_buffered(root / "keyframes.parquet")
+        # The object index may still contain clips whose keyframe index was
+        # pruned. One vectorized membership scan costs one byte per object.
+        keyframe_present = objects.keyframe_id.isin(keyframes.keyframe_id).to_numpy(dtype=bool)
+        LOGGER.info("keyframe index excludes %d of %d objects without a keyframe",
+                    n - int(np.count_nonzero(keyframe_present)), n)
         shots_path = root / "shots.parquet"
         shots = read_parquet_buffered(shots_path) if shots_path.is_file() else pd.DataFrame(columns=["clip_id", "shot_no", "start_s", "end_s"])
         shape_pca = basis = None
@@ -288,7 +302,7 @@ class Library:
         labels, language_status, language_reason = read_clip_languages(root, objects.clip_id)
         return cls(root, objects, masks_bin, shape_fp, clip_emb, meta, keyframes, shots,
                    shape_pca, basis, pca_status, pca_reason, subject_score, subject_status, subject_reason,
-                   labels, language_status, language_reason)
+                   labels, language_status, language_reason, keyframe_present=keyframe_present)
 
     def language_mask(self, languages, keep_no_speech=False) -> np.ndarray:
         """Cache vectorized membership for each configured language filter."""
@@ -405,6 +419,80 @@ def _rerank(query_mask, candidate_blobs, mode, limits, soft_params, workers):
     return [match for chunk in chunks for match in chunk]
 
 
+def _appearance_rerank(library, query, sorted_rows, config):
+    """Rerank only the best distinct keys, retaining several rows per key.
+
+    The resident spawn pool receives small independent tasks; it never receives
+    library metadata or memory maps. Outside-pool rows cannot be returned.
+    """
+    from .appearance import appearance_chunk, grayscale, prepare_query_face, resolve_face_model
+
+    counts = {}
+    rows = []
+    for row in sorted_rows:
+        key = row.clip_id if config.dedupe == "clip" else (row.clip_id, row.shot_no)
+        if key not in counts:
+            if len(counts) >= config.pool_keys:
+                continue
+            counts[key] = 0
+        if counts[key] < config.rows_per_key:
+            rows.append(row)
+            counts[key] += 1
+
+    pool = _get_pool(config.workers) if config.workers > 1 else None
+    model = config.face_model
+    yaw, face_status = None, None
+    if config.face_weight != 0:
+        model = model or resolve_face_model()
+        task = (query.image, query.mask, model, config.face_score_threshold)
+        try:
+            yaw, face_status = pool.submit(prepare_query_face, task).result() if pool else prepare_query_face(task)
+        except BrokenProcessPool:
+            _reset_pool(pool)
+            pool = None
+            yaw, face_status = prepare_query_face(task)
+
+    values = []
+    if rows and (config.structure_weight != 0 or yaw is not None):
+        candidates = []
+        for row in rows:
+            try:
+                path = str(library.keyframe_path(row.keyframe_id))
+            except KeyError:
+                # A partially pruned library can retain objects without a
+                # keyframe index entry. Send the same no-image marker to workers.
+                path = None
+            candidates.append((path, library.mask_bytes(row.object_id), row.transform))
+        chunk_size = max(1, math.ceil(len(rows) / (max(1, config.workers) * 4)))
+        gray = grayscale(query.image) if config.structure_weight != 0 else None
+        tasks = [(gray, query.mask, candidates[i:i+chunk_size], config.structure_weight != 0,
+                  yaw, model, config.face_score_threshold, config.face_missing_score)
+                 for i in range(0, len(rows), chunk_size)]
+        try:
+            chunks = list(pool.map(appearance_chunk, tasks)) if pool else list(map(appearance_chunk, tasks))
+        except BrokenProcessPool:
+            LOGGER.warning("appearance worker pool broke; retrying this query in-process")
+            _reset_pool(pool)
+            chunks = list(map(appearance_chunk, tasks))
+        values = [value for chunk in chunks for value in chunk]
+        # If inference failed, disable the face term consistently for all rows.
+        errors = [value[3] for value in values if value[3]]
+        if errors:
+            face_status = errors[0]
+            yaw = None
+        rows = [replace(row, structure_sim=struct, face_term=face if yaw is not None else None,
+                        query_face_yaw=yaw, candidate_face_yaw=cyaw if yaw is not None else None,
+                        final_score=row.final_score + config.structure_weight * (struct or 0.)
+                        + config.face_weight * (face if yaw is not None and face is not None else 0.))
+                for row, (struct, face, cyaw, _) in zip(rows, values)]
+    parts = []
+    if config.structure_weight != 0:
+        parts.append(f"structure {config.structure_weight:.2f}")
+    if config.face_weight != 0:
+        parts.append(f"face: {face_status}" if face_status else f"face {config.face_weight:.2f} (query yaw {yaw:.2f})")
+    return rows, "; ".join(parts)
+
+
 def _coarse_cosines(query_fp, matrix, chunk=65536, threads=None):
     """Dot every (fp16) fingerprint row with the query, chunked across threads.
 
@@ -454,6 +542,10 @@ def rank(library: Library, query: QueryObject, mode: str = "soft", semantic_weig
     if isinstance(params, dict):
         base = load_retrieval_config()
         updates = {key: value for key, value in params.items() if key in {"coarse_n", "hard_coarse_n", "workers", "k", "semantic_weight", "coarse_method", "pca_shortlist_factor", "min_subject_score", "languages", "keep_no_speech", "dedupe"}}
+        appearance_names = {"structure_weight", "face_weight", "pool_keys", "rows_per_key",
+                            "face_model", "face_score_threshold", "face_missing_score"}
+        updates.update({key: value for key, value in params.get("appearance", {}).items() if key in appearance_names})
+        updates.update({key: value for key, value in params.items() if key in appearance_names})
         if isinstance(params.get("hard_limits"), dict):
             base = override_config(base, **params["hard_limits"])
         elif isinstance(params.get("hard_limits"), HardLimits):
@@ -530,6 +622,7 @@ def rank(library: Library, query: QueryObject, mode: str = "soft", semantic_weig
     else:
         survivor_ids = np.arange(len(library.objects), dtype=np.int64)
         prefilter_time = 0.0
+    survivor_ids = survivor_ids[library.keyframe_present[survivor_ids]]
     if subject_filter == "applied":
         survivor_ids = survivor_ids[np.asarray(library.subject_score[survivor_ids]) >= subject_threshold]
     if config.languages and library.language_status == "valid":
@@ -601,6 +694,13 @@ def rank(library: Library, query: QueryObject, mode: str = "soft", semantic_weig
             clip_lang=library.clip_language.get(clip_id, (None, None))[1] or None,
         ))
     rows.sort(key=lambda item: (-item.final_score, -item.geometric_score, item.object_id))
+    appearance_status = "off"
+    appearance_time = 0.0
+    if config.structure_weight != 0 or config.face_weight != 0:
+        appearance_start = time.perf_counter()
+        rows, appearance_status = _appearance_rerank(library, query, rows, config)
+        rows.sort(key=lambda item: (-item.final_score, -item.geometric_score, item.object_id))
+        appearance_time = time.perf_counter() - appearance_start
     # rows are sorted best-first, so the first row per key is the best one.
     per_clip = config.dedupe == "clip"
     merged: dict[tuple[str, int] | str, Result] = {}
@@ -609,9 +709,9 @@ def rank(library: Library, query: QueryObject, mode: str = "soft", semantic_weig
         if key not in merged:
             merged[key] = item
     results = sorted(merged.values(), key=lambda item: (-item.final_score, -item.geometric_score, item.object_id))[:top_k]
-    timings = {"coarse_search_s": float(coarse_time), "prefilter_s": float(prefilter_time), "rerank_s": float(rerank_time), "pca_s": float(pca_time), "rescore_s": float(rescore_time), "total_s": float(time.perf_counter() - started)}
+    timings = {"coarse_search_s": float(coarse_time), "prefilter_s": float(prefilter_time), "rerank_s": float(rerank_time), "appearance_s": float(appearance_time), "pca_s": float(pca_time), "rescore_s": float(rescore_time), "total_s": float(time.perf_counter() - started)}
     LOGGER.info("retrieval timings: %s", timings)
-    return RankedResults(results, timings, method, subject_filter, language_filter)
+    return RankedResults(results, timings, method, subject_filter, language_filter, appearance_status)
 
 
 __all__ = ["Library", "QueryObject", "Result", "RankedResults", "rank"]

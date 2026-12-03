@@ -31,7 +31,9 @@ from .retrieval_config import MATCH_MODES, load_retrieval_config, override_confi
 
 LOGGER = logging.getLogger(__name__)
 _FILTER_CONTEXT_KEYS = ("min_subject_score", "eligible_pool_size", "eligible_pool_fingerprint",
-                        "languages", "keep_no_speech", "language_filter", "level_presets")
+                        "languages", "keep_no_speech", "language_filter", "level_presets", "appearance_weights", "appearance_config")
+_APPEARANCE_CONFIG_KEYS = ("structure_weight", "face_weight", "pool_keys", "rows_per_key",
+                           "face_score_threshold", "face_missing_score", "face_model")
 
 
 def _write_text_atomic(path: Path, text: str) -> None:
@@ -195,6 +197,30 @@ def _validate_level_presets(contexts, expected, operation: str) -> None:
         )
 
 
+def _validate_appearance_weights(contexts, expected, operation: str) -> None:
+    if any(context.get("appearance_weights") is None or context["appearance_weights"] != expected
+           for context in contexts):
+        raise ValueError(
+            f"Cannot {operation} self-test: existing records have different or missing "
+            "appearance weights; choose a new output directory"
+        )
+
+
+def _validate_appearance_config(contexts, expected, operation: str) -> None:
+    """Reject old or incompatible appearance settings, including missing fields."""
+    def complete(value):
+        return isinstance(value, dict) and all(key in value for key in _APPEARANCE_CONFIG_KEYS)
+
+    if contexts and (not complete(expected) or any(
+        not complete(context.get("appearance_config")) or context["appearance_config"] != expected
+        for context in contexts
+    )):
+        raise ValueError(
+            f"Cannot {operation} self-test: existing records have different or missing "
+            "appearance configuration; choose a new output directory"
+        )
+
+
 def summarize_records(records: Iterable[dict[str, Any]], k_values: tuple[int, ...] = (1, 10, 50)) -> dict[str, Any]:
     records = list(records)
     fingerprints = {record.get("eligible_pool_fingerprint") for record in records}
@@ -202,6 +228,8 @@ def summarize_records(records: Iterable[dict[str, Any]], k_values: tuple[int, ..
         raise ValueError("Cannot merge self-test records: eligible candidate pool fingerprints differ or are missing; use records from the same pool")
     if records:
         _validate_level_presets(records, records[0].get("level_presets"), "merge")
+        _validate_appearance_weights(records, records[0].get("appearance_weights"), "merge")
+        _validate_appearance_config(records, records[0].get("appearance_config"), "merge")
     summary: dict[str, Any] = {"n": len(records), "modes": {}, "sam": {}}
     if records:
         for key in _FILTER_CONTEXT_KEYS:
@@ -280,7 +308,7 @@ def _markdown(summary: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def run_selftest(library_root: str | Path, out: str | Path, n: int = 200, seed: int = 0, mask_source: str = "both", modes: Iterable[str] = ("soft", "medium"), k_max: int = 50, semantic: float = 0.0, config_path: str | Path | None = None, retrieval_config: str | Path | None = None, device: str = "cuda:0", workers: int | None = None, coarse_n: int | None = None, hard_coarse_n: int | None = None, coarse_method: str | None = None, pca_shortlist_factor: int | None = None, min_subject_score: float | None = None, preload: bool = False, shard: str | None = None, point_segmenter: Any = None, embedder: Any = None, render_failures: int = 0, languages: str | list[str] | tuple[str, ...] | None = None, keep_no_speech: bool | None = None) -> dict[str, Any]:
+def run_selftest(library_root: str | Path, out: str | Path, n: int = 200, seed: int = 0, mask_source: str = "both", modes: Iterable[str] = ("soft", "medium"), k_max: int = 50, semantic: float = 0.0, config_path: str | Path | None = None, retrieval_config: str | Path | None = None, device: str = "cuda:0", workers: int | None = None, coarse_n: int | None = None, hard_coarse_n: int | None = None, coarse_method: str | None = None, pca_shortlist_factor: int | None = None, min_subject_score: float | None = None, preload: bool = False, shard: str | None = None, point_segmenter: Any = None, embedder: Any = None, render_failures: int = 0, languages: str | list[str] | tuple[str, ...] | None = None, keep_no_speech: bool | None = None, structure_weight: float = 0.0, face_weight: float = 0.0) -> dict[str, Any]:
     """Run or resume the self-test and write summary.json/summary.md."""
     root, out = Path(library_root), Path(out)
     out.mkdir(parents=True, exist_ok=True)
@@ -292,10 +320,21 @@ def run_selftest(library_root: str | Path, out: str | Path, n: int = 200, seed: 
     records_path = out / (f"records-{shard_index:03d}-of-{shard_count:03d}.jsonl" if shard_count > 1 else "records.jsonl")
     previous_records = _load_records(out)
     config = load_retrieval_config(retrieval_config)
-    config = override_config(config, semantic_weight=float(semantic), workers=workers, coarse_n=coarse_n, hard_coarse_n=hard_coarse_n, coarse_method=coarse_method, pca_shortlist_factor=pca_shortlist_factor, min_subject_score=min_subject_score, k=int(k_max), languages=languages, keep_no_speech=keep_no_speech,
+    config = override_config(config, semantic_weight=float(semantic), structure_weight=float(structure_weight), face_weight=float(face_weight), workers=workers, coarse_n=coarse_n, hard_coarse_n=hard_coarse_n, coarse_method=coarse_method, pca_shortlist_factor=pca_shortlist_factor, min_subject_score=min_subject_score, k=int(k_max), languages=languages, keep_no_speech=keep_no_speech,
                              # Recall is scored against the source shot, so merge per shot: with
                              # per-clip merging a sibling shot of the same clip could hide the hit.
                              dedupe="shot")
+    if config.face_model is None:
+        from .query import resolve_face_model
+        try:
+            paths = load_paths(config_path)
+        except FileNotFoundError:
+            paths = None
+        config = resolve_face_model(config, paths)
+        if config.face_model is None:
+            # Match rank's fallback when no explicit paths were available.
+            from .appearance import resolve_face_model as default_face_model
+            config = override_config(config, face_model=default_face_model())
     modes = [str(m).strip().lower() for m in modes if str(m).strip()]
     if any(mode not in MATCH_MODES for mode in modes):
         raise ValueError("modes must contain only soft, medium, hard, exact")
@@ -309,6 +348,7 @@ def run_selftest(library_root: str | Path, out: str | Path, n: int = 200, seed: 
         LOGGER.warning("language filter unavailable; sampling without filtering: %s", language_filter)
     if config.languages and library.language_status == "valid":
         eligible = eligible[library.language_mask(config.languages, config.keep_no_speech)[eligible]]
+    eligible = eligible[library.keyframe_present[eligible]]
     # arange/flatnonzero and the intersections above preserve sorted object IDs.
     # Hash the full pool in a fixed byte order, including candidates never sampled.
     pool_fingerprint = hashlib.sha1(np.ascontiguousarray(eligible, dtype="<i8")).hexdigest()
@@ -317,6 +357,9 @@ def run_selftest(library_root: str | Path, out: str | Path, n: int = 200, seed: 
                 "eligible_pool_fingerprint": pool_fingerprint,
                 "languages": list(config.languages), "keep_no_speech": config.keep_no_speech,
                 "language_filter": language_filter,
+                "appearance_weights": {"structure_weight": config.structure_weight,
+                                       "face_weight": config.face_weight},
+                "appearance_config": {name: getattr(config, name) for name in _APPEARANCE_CONFIG_KEYS},
                 # The transform-cost normalisers also shape medium/hard scoring, so they
                 # are part of the compatibility context checked on resume and merge.
                 "level_presets": {mode: {**config.level_for(mode).__dict__,
@@ -330,6 +373,8 @@ def run_selftest(library_root: str | Path, out: str | Path, n: int = 200, seed: 
     if any(context.get("eligible_pool_fingerprint") != pool_fingerprint for context in previous_contexts):
         raise ValueError("Cannot resume self-test: eligible candidate pool fingerprint changed or is missing; choose a new output directory")
     _validate_level_presets(previous_contexts, settings["level_presets"], "resume")
+    _validate_appearance_weights(previous_contexts, settings["appearance_weights"], "resume")
+    _validate_appearance_config(previous_contexts, settings["appearance_config"], "resume")
     for record in previous_records:
         index = int(record["sample_index"])
         mismatch = index < 0 or index >= len(sample_ids) or int(record["object_id"]) != sample_ids[index]
@@ -421,6 +466,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--out", required=True); parser.add_argument("--n", type=int, default=200); parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--mask-source", choices=("sam", "gt", "both"), default="both"); parser.add_argument("--modes", default="soft,medium"); parser.add_argument("--k-max", type=int, default=50)
     parser.add_argument("--semantic", type=float, default=0.0); parser.add_argument("--min-subject", type=float, default=None); parser.add_argument("--device", default="cuda:0"); parser.add_argument("--workers", type=int); parser.add_argument("--coarse-n", type=int); parser.add_argument("--hard-coarse-n", type=int); parser.add_argument("--coarse-method", choices=("auto", "exact", "pca")); parser.add_argument("--pca-shortlist-factor", type=int)
+    parser.add_argument("--structure-weight", type=float, default=0.0); parser.add_argument("--face-weight", type=float, default=0.0)
     parser.add_argument("--languages", default=None, help="comma-separated spoken languages; empty disables the filter"); parser.add_argument("--keep-no-speech", action="store_true", default=None)
     parser.add_argument("--preload", action="store_true", help="load shape fingerprints and masks into RAM"); parser.add_argument("--shard"); parser.add_argument("--summarize-only", action="store_true"); parser.add_argument("--render-failures", type=int, default=0)
     return parser
@@ -441,13 +487,15 @@ def main(argv: list[str] | None = None) -> int:
             elif previous.get("eligible_pool_fingerprint") is not None and previous["eligible_pool_fingerprint"] != summary.get("eligible_pool_fingerprint"):
                 raise ValueError("Cannot merge self-test records: eligible candidate pool fingerprint differs from the saved summary; use records from the same pool")
             _validate_level_presets([previous], summary.get("level_presets"), "merge")
+            _validate_appearance_weights([previous], summary.get("appearance_weights"), "merge")
+            _validate_appearance_config([previous], summary.get("appearance_config"), "merge")
         _write_text_atomic(summary_path, json.dumps(summary, indent=2, sort_keys=True) + "\n")
         _write_text_atomic(out / "summary.md", _markdown(summary))
         print((out / "summary.md").read_text(), end="")
         return 0
     if not args.library_root:
         args.library_root = str(load_paths(args.config).library_root)
-    run_selftest(args.library_root, out, n=args.n, seed=args.seed, mask_source=args.mask_source, modes=args.modes.split(","), k_max=args.k_max, semantic=args.semantic, config_path=args.config, retrieval_config=args.retrieval_config, device=args.device, workers=args.workers, coarse_n=args.coarse_n, hard_coarse_n=args.hard_coarse_n, coarse_method=args.coarse_method, pca_shortlist_factor=args.pca_shortlist_factor, min_subject_score=args.min_subject, preload=args.preload, shard=args.shard, render_failures=args.render_failures, languages=args.languages, keep_no_speech=args.keep_no_speech)
+    run_selftest(args.library_root, out, n=args.n, seed=args.seed, mask_source=args.mask_source, modes=args.modes.split(","), k_max=args.k_max, semantic=args.semantic, config_path=args.config, retrieval_config=args.retrieval_config, device=args.device, workers=args.workers, coarse_n=args.coarse_n, hard_coarse_n=args.hard_coarse_n, coarse_method=args.coarse_method, pca_shortlist_factor=args.pca_shortlist_factor, min_subject_score=args.min_subject, preload=args.preload, shard=args.shard, render_failures=args.render_failures, languages=args.languages, keep_no_speech=args.keep_no_speech, structure_weight=args.structure_weight, face_weight=args.face_weight)
     return 0
 
 

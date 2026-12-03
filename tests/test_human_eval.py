@@ -140,6 +140,36 @@ def test_pool_pipeline_deduplicates_and_is_stable(tmp_path):
     assert json.loads((out / "items.json").read_text())["queries"]["q1"] == entries
 
 
+def test_pool_refills_appearance_pool_after_excluding_top_clip(tmp_path):
+    from matchcut_retriever.retrieval import Library
+    from test_retrieval import make_library
+
+    root = make_library(tmp_path / "library", [
+        ("excluded", 0, "square"), ("eligible1", 0, "square"),
+        ("eligible2", 0, "square"),
+    ])
+    library = Library.load(root)
+    out = tmp_path / "eval"
+    query_dir = out / "queries" / "q1"
+    query_dir.mkdir(parents=True)
+    Image.fromarray(np.full((80, 120, 3), 160, np.uint8)).save(query_dir / "prepared.png")
+    Image.fromarray(library.mask(0).astype(np.uint8) * 255).save(query_dir / "mask.png")
+    (out / "queries.json").write_text(json.dumps({"queries": [{"id": "q1", "exclude_clips": ["excluded"]}]}))
+    config = tmp_path / "retrieval.toml"
+    config.write_text('[retrieval]\nworkers=1\nlanguages=[]\nmin_subject_score=0\n'
+                      '[retrieval.appearance]\nstructure_weight=0.3\nface_weight=0\npool_keys=1\n')
+
+    rankings, items = pool_results(out, library_root=root, retrieval_config=config,
+                                   k=1, modes=("exact",))
+    result = rankings["q1"]["exact"]
+    assert [row["clip_id"] for row in result["results"]] == ["eligible1"]
+    assert [item["clip_id"] for item in items["q1"]] == ["eligible1"]
+    # The coarse pool already covered the whole library on the first attempt;
+    # retrying is still necessary to include a second appearance key.
+    assert len(result["coarse_sizes"]) == 2
+    assert all(size["coarse_n"] == 3 for size in result["coarse_sizes"])
+
+
 def test_report_lists_unlabeled_queries_and_unjudged_items(tmp_path):
     out, ids = _seed_output(tmp_path)
     queries = json.loads((out / "queries.json").read_text())["queries"]
@@ -169,3 +199,31 @@ def test_query_preview_outlines_mask(tmp_path):
     assert preview.shape == (40, 60, 3)
     # The outline is drawn on the mask boundary; the prepared image itself was black.
     assert preview[10, 20:40].any() and not preview[0, 0].any()
+
+
+def test_pool_resolves_face_model_from_explicit_paths_and_records_status(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import matchcut_retriever.human_eval as human_eval
+    from matchcut_retriever.retrieval import RankedResults
+
+    out, _ = _seed_output(tmp_path)
+    mask = np.zeros((12, 16), np.uint8)
+    mask[2:10, 3:12] = 255
+    Image.fromarray(mask).save(out / "queries" / "q1" / "mask.png")
+    config = tmp_path / "paths.toml"
+    config.write_text("[paths]\nvideo_root='/v'\nmanifest_dir='/m'\nannotation_dir='/a'\n"
+                      "library_root='/unused'\nhf_cache='" + str(tmp_path / "cache") + "'\n")
+    monkeypatch.setattr(human_eval.Library, "load", lambda *args, **kwargs: SimpleNamespace(objects=[1]))
+    seen = []
+
+    def fake_rank(*args, **kwargs):
+        seen.append(kwargs["params"].face_model)
+        results = RankedResults()
+        results.appearance = "face: unavailable: missing model"
+        return results
+
+    monkeypatch.setattr(human_eval, "rank", fake_rank)
+    pool_results(out, config=config, library_root=tmp_path / "library", modes=("exact",))
+    assert seen == [str(tmp_path / "cache" / "opencv_zoo" / "face_detection_yunet_2023mar.onnx")]
+    rankings = json.loads((out / "rankings.json").read_text())
+    assert rankings["q1"]["exact"]["appearance"] == "face: unavailable: missing model"
