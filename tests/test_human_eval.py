@@ -140,6 +140,36 @@ def test_pool_pipeline_deduplicates_and_is_stable(tmp_path):
     assert json.loads((out / "items.json").read_text())["queries"]["q1"] == entries
 
 
+def test_pool_refills_appearance_pool_after_excluding_top_clip(tmp_path):
+    from matchcut_retriever.retrieval import Library
+    from test_retrieval import make_library
+
+    root = make_library(tmp_path / "library", [
+        ("excluded", 0, "square"), ("eligible1", 0, "square"),
+        ("eligible2", 0, "square"),
+    ])
+    library = Library.load(root)
+    out = tmp_path / "eval"
+    query_dir = out / "queries" / "q1"
+    query_dir.mkdir(parents=True)
+    Image.fromarray(np.full((80, 120, 3), 160, np.uint8)).save(query_dir / "prepared.png")
+    Image.fromarray(library.mask(0).astype(np.uint8) * 255).save(query_dir / "mask.png")
+    (out / "queries.json").write_text(json.dumps({"queries": [{"id": "q1", "exclude_clips": ["excluded"]}]}))
+    config = tmp_path / "retrieval.toml"
+    config.write_text('[retrieval]\nworkers=1\nlanguages=[]\nmin_subject_score=0\n'
+                      '[retrieval.appearance]\nstructure_weight=0.3\nface_weight=0\npool_keys=1\n')
+
+    rankings, items = pool_results(out, library_root=root, retrieval_config=config,
+                                   k=1, modes=("exact",))
+    result = rankings["q1"]["exact"]
+    assert [row["clip_id"] for row in result["results"]] == ["eligible1"]
+    assert [item["clip_id"] for item in items["q1"]] == ["eligible1"]
+    # The coarse pool already covered the whole library on the first attempt;
+    # retrying is still necessary to include a second appearance key.
+    assert len(result["coarse_sizes"]) == 2
+    assert all(size["coarse_n"] == 3 for size in result["coarse_sizes"])
+
+
 def test_report_lists_unlabeled_queries_and_unjudged_items(tmp_path):
     out, ids = _seed_output(tmp_path)
     queries = json.loads((out / "queries.json").read_text())["queries"]

@@ -445,8 +445,15 @@ def _appearance_rerank(library, query, sorted_rows, config):
 
     values = []
     if rows and (config.structure_weight != 0 or yaw is not None):
-        candidates = [(str(library.keyframe_path(row.keyframe_id)), library.mask_bytes(row.object_id), row.transform)
-                      for row in rows]
+        candidates = []
+        for row in rows:
+            try:
+                path = str(library.keyframe_path(row.keyframe_id))
+            except KeyError:
+                # A partially pruned library can retain objects without a
+                # keyframe index entry. Send the same no-image marker to workers.
+                path = None
+            candidates.append((path, library.mask_bytes(row.object_id), row.transform))
         chunk_size = max(1, math.ceil(len(rows) / (max(1, config.workers) * 4)))
         gray = grayscale(query.image) if config.structure_weight != 0 else None
         tasks = [(gray, query.mask, candidates[i:i+chunk_size], config.structure_weight != 0,

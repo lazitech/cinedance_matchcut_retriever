@@ -76,6 +76,9 @@ def test_summarize_records_recall_arithmetic():
     for record in records:
         record["level_presets"] = {"soft": {"cost_weight": 0.1}}
         record["appearance_weights"] = {"structure_weight": 0.0, "face_weight": 0.0}
+        record["appearance_config"] = {"structure_weight": 0.0, "face_weight": 0.0,
+            "pool_keys": 150, "rows_per_key": 3, "face_score_threshold": 0.6,
+            "face_missing_score": 0.5, "face_model": None}
     summary = summarize_records(records)
     entry = summary["modes"]["gt"]["soft"]
     assert entry["n"] == 3
@@ -121,6 +124,48 @@ def test_face_weight_without_local_config_is_unavailable_without_crashing(tmp_pa
     assert summary["n"] == 1
     assert summary["appearance_weights"]["face_weight"] == 0.3
     assert not summary["failures"]
+
+
+def test_appearance_config_recorded_and_pool_change_rejected_on_resume_and_merge(tmp_path, monkeypatch):
+    root = _build(tmp_path / "lib")
+    monkeypatch.setenv("MCR_CONFIG", str(tmp_path / "missing.toml"))
+    config = tmp_path / "retrieval.toml"
+    config.write_text('[retrieval.appearance]\npool_keys = 1\nface_model = "model-a.onnx"\n')
+    kwargs = dict(n=2, mask_source="gt", modes=("exact",), workers=1,
+                  retrieval_config=config)
+    out = tmp_path / "out"
+    summary = run_selftest(root, out, **kwargs)
+    expected = {"structure_weight": 0.0, "face_weight": 0.0, "pool_keys": 1,
+                "rows_per_key": 3, "face_score_threshold": .6, "face_missing_score": .5,
+                "face_model": "model-a.onnx"}
+    assert summary["appearance_config"] == expected
+    record_path = out / "records.jsonl"
+    before = record_path.read_text()
+    records = [json.loads(line) for line in before.splitlines()]
+    assert all(record["appearance_config"] == expected for record in records)
+
+    config.write_text('[retrieval.appearance]\npool_keys = 2\nface_model = "model-a.onnx"\n')
+    with pytest.raises(ValueError, match="appearance configuration"):
+        run_selftest(root, out, **kwargs)
+    assert record_path.read_text() == before
+
+    records[1]["appearance_config"]["pool_keys"] = 2
+    record_path.write_text("".join(json.dumps(record) + "\n" for record in records))
+    with pytest.raises(ValueError, match="Cannot merge.*appearance configuration"):
+        main(["--out", str(out), "--summarize-only"])
+
+
+def test_selftest_records_resolved_face_model_even_when_face_weight_zero(tmp_path, monkeypatch):
+    root = _build(tmp_path / "lib")
+    cache = tmp_path / "cache"
+    local = tmp_path / "local.toml"
+    local.write_text('[paths]\n' + ''.join(f'{name} = "{tmp_path}"\n' for name in
+        ("video_root", "manifest_dir", "annotation_dir", "library_root"))
+        + f'hf_cache = "{cache}"\n')
+    summary = run_selftest(root, tmp_path / "out", n=0, mask_source="gt", modes=("exact",),
+                           workers=1, config_path=local)
+    assert summary["appearance_config"]["face_model"] == str(
+        cache / "opencv_zoo" / "face_detection_yunet_2023mar.onnx")
 
 
 def test_sampling_respects_language_filter(tmp_path):

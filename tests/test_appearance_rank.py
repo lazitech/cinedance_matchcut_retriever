@@ -106,3 +106,47 @@ def test_appearance_spawn_pool_matches_inline(tmp_path):
     pool = retrieval._get_pool(2)
     rank(lib, query, 'exact', params=replace(cfg, workers=2), k=10)
     assert retrieval._get_pool(2) is pool
+
+
+@pytest.mark.parametrize('missing', ['unknown_id', 'deleted_file', 'unreadable_file'])
+@pytest.mark.parametrize('workers', [1, 2])
+def test_missing_keyframes_contribute_no_appearance(tmp_path, monkeypatch, missing, workers):
+    from matchcut_retriever import appearance
+
+    root = make_library(tmp_path / 'pruned', [('missing', 0, 'square'), ('present', 0, 'square')])
+    lib = Library.load(root)
+    path = lib.keyframe_path('missing:0:0')
+    if missing == 'unknown_id':
+        lib.keyframe_lookup.pop('missing:0:0')
+    elif missing == 'deleted_file':
+        path.unlink()
+    else:
+        path.write_bytes(b'not a JPEG')
+    query = QueryObject.from_mask(_pattern(), lib.mask(0))
+    # Inline checks keep the face term active without an ONNX model. The
+    # spawned variant verifies the missing-path marker survives serialization.
+    monkeypatch.setattr(appearance, 'prepare_query_face', lambda _: (.4, None))
+    monkeypatch.setattr(appearance, 'get_face_detector', lambda *a: (None, None))
+    config = replace(_config(), workers=workers, structure_weight=.3,
+                     face_weight=.3 if workers == 1 else 0)
+    results = rank(lib, query, 'exact', params=config)
+    by_clip = {row.clip_id: row for row in results}
+    assert set(by_clip) == {'missing', 'present'}
+    row = by_clip['missing']
+    assert row.structure_sim is None and row.face_term is None
+    assert row.candidate_face_yaw is None
+    assert row.final_score == row.geometric_score
+    assert by_clip['present'].structure_sim is not None
+    if workers == 1:
+        assert row.query_face_yaw == .4
+        assert by_clip['present'].face_term == config.face_missing_score
+
+
+def test_keyframe_decoder_failure_is_no_image(monkeypatch):
+    from matchcut_retriever.appearance import load_keyframe
+
+    def fail(*args):
+        raise cv2.error('unreadable image')
+
+    monkeypatch.setattr(cv2, 'imread', fail)
+    assert load_keyframe('unreadable.jpg') is None

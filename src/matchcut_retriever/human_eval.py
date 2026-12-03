@@ -114,8 +114,10 @@ def pool_results(out, config=None, library_root=None, retrieval_config=None, k=1
             for factor in (1, 2, 4, 8, 16):
                 coarse_n = min(len(lib.objects), max(1, base_coarse * factor))
                 hard_coarse_n = min(len(lib.objects), max(1, int(rc.coarse_n_for("medium")) * factor))
+                pool_keys = max(1, min(len(lib.objects), int(rc.pool_keys) * factor))
                 coarse_sizes.append({"coarse_n": coarse_n, "hard_coarse_n": hard_coarse_n})
                 params = override_config(rc, coarse_n=coarse_n, hard_coarse_n=hard_coarse_n,
+                                         pool_keys=pool_keys,
                                          k=max(int(k), len(lib.objects)))
                 if mode in ("hard", "exact"):
                     levels = {**params.levels, mode: replace(params.levels[mode], coarse_n=coarse_n)}
@@ -124,7 +126,9 @@ def pool_results(out, config=None, library_root=None, retrieval_config=None, k=1
                                k=max(int(k), len(lib.objects)), params=params)
                 eligible = [r for r in results if r.clip_id not in excluded]
                 excluded_count = len(results) - len(eligible)
-                if len(eligible) >= int(k) or coarse_n >= len(lib.objects):
+                appearance_active = params.structure_weight != 0 or params.face_weight != 0
+                exhausted = coarse_n >= len(lib.objects) and (not appearance_active or pool_keys >= len(lib.objects))
+                if len(eligible) >= int(k) or exhausted:
                     break
             filtered = eligible[:int(k)]
             rankings[qid][mode] = {"results": [r.to_dict() for r in filtered], "timings": dict(getattr(results, "timings", {})), "appearance": getattr(results, "appearance", "off"), "elapsed_s": time.perf_counter() - started, "excluded_count": excluded_count, "coarse_sizes": coarse_sizes}

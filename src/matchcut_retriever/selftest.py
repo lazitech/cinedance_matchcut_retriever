@@ -31,7 +31,9 @@ from .retrieval_config import MATCH_MODES, load_retrieval_config, override_confi
 
 LOGGER = logging.getLogger(__name__)
 _FILTER_CONTEXT_KEYS = ("min_subject_score", "eligible_pool_size", "eligible_pool_fingerprint",
-                        "languages", "keep_no_speech", "language_filter", "level_presets", "appearance_weights")
+                        "languages", "keep_no_speech", "language_filter", "level_presets", "appearance_weights", "appearance_config")
+_APPEARANCE_CONFIG_KEYS = ("structure_weight", "face_weight", "pool_keys", "rows_per_key",
+                           "face_score_threshold", "face_missing_score", "face_model")
 
 
 def _write_text_atomic(path: Path, text: str) -> None:
@@ -204,6 +206,21 @@ def _validate_appearance_weights(contexts, expected, operation: str) -> None:
         )
 
 
+def _validate_appearance_config(contexts, expected, operation: str) -> None:
+    """Reject old or incompatible appearance settings, including missing fields."""
+    def complete(value):
+        return isinstance(value, dict) and all(key in value for key in _APPEARANCE_CONFIG_KEYS)
+
+    if contexts and (not complete(expected) or any(
+        not complete(context.get("appearance_config")) or context["appearance_config"] != expected
+        for context in contexts
+    )):
+        raise ValueError(
+            f"Cannot {operation} self-test: existing records have different or missing "
+            "appearance configuration; choose a new output directory"
+        )
+
+
 def summarize_records(records: Iterable[dict[str, Any]], k_values: tuple[int, ...] = (1, 10, 50)) -> dict[str, Any]:
     records = list(records)
     fingerprints = {record.get("eligible_pool_fingerprint") for record in records}
@@ -212,6 +229,7 @@ def summarize_records(records: Iterable[dict[str, Any]], k_values: tuple[int, ..
     if records:
         _validate_level_presets(records, records[0].get("level_presets"), "merge")
         _validate_appearance_weights(records, records[0].get("appearance_weights"), "merge")
+        _validate_appearance_config(records, records[0].get("appearance_config"), "merge")
     summary: dict[str, Any] = {"n": len(records), "modes": {}, "sam": {}}
     if records:
         for key in _FILTER_CONTEXT_KEYS:
@@ -306,13 +324,17 @@ def run_selftest(library_root: str | Path, out: str | Path, n: int = 200, seed: 
                              # Recall is scored against the source shot, so merge per shot: with
                              # per-clip merging a sibling shot of the same clip could hide the hit.
                              dedupe="shot")
-    if config.face_weight and config.face_model is None:
+    if config.face_model is None:
         from .query import resolve_face_model
         try:
             paths = load_paths(config_path)
         except FileNotFoundError:
             paths = None
         config = resolve_face_model(config, paths)
+        if config.face_model is None:
+            # Match rank's fallback when no explicit paths were available.
+            from .appearance import resolve_face_model as default_face_model
+            config = override_config(config, face_model=default_face_model())
     modes = [str(m).strip().lower() for m in modes if str(m).strip()]
     if any(mode not in MATCH_MODES for mode in modes):
         raise ValueError("modes must contain only soft, medium, hard, exact")
@@ -336,6 +358,7 @@ def run_selftest(library_root: str | Path, out: str | Path, n: int = 200, seed: 
                 "language_filter": language_filter,
                 "appearance_weights": {"structure_weight": config.structure_weight,
                                        "face_weight": config.face_weight},
+                "appearance_config": {name: getattr(config, name) for name in _APPEARANCE_CONFIG_KEYS},
                 # The transform-cost normalisers also shape medium/hard scoring, so they
                 # are part of the compatibility context checked on resume and merge.
                 "level_presets": {mode: {**config.level_for(mode).__dict__,
@@ -350,6 +373,7 @@ def run_selftest(library_root: str | Path, out: str | Path, n: int = 200, seed: 
         raise ValueError("Cannot resume self-test: eligible candidate pool fingerprint changed or is missing; choose a new output directory")
     _validate_level_presets(previous_contexts, settings["level_presets"], "resume")
     _validate_appearance_weights(previous_contexts, settings["appearance_weights"], "resume")
+    _validate_appearance_config(previous_contexts, settings["appearance_config"], "resume")
     for record in previous_records:
         index = int(record["sample_index"])
         mismatch = index < 0 or index >= len(sample_ids) or int(record["object_id"]) != sample_ids[index]
@@ -463,6 +487,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError("Cannot merge self-test records: eligible candidate pool fingerprint differs from the saved summary; use records from the same pool")
             _validate_level_presets([previous], summary.get("level_presets"), "merge")
             _validate_appearance_weights([previous], summary.get("appearance_weights"), "merge")
+            _validate_appearance_config([previous], summary.get("appearance_config"), "merge")
         _write_text_atomic(summary_path, json.dumps(summary, indent=2, sort_keys=True) + "\n")
         _write_text_atomic(out / "summary.md", _markdown(summary))
         print((out / "summary.md").read_text(), end="")

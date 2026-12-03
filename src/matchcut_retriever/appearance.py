@@ -212,8 +212,13 @@ def prepare_query_face(args):
 
 def load_keyframe(path):
     """Load only selected keyframes; a missing image contributes no evidence."""
-    image = cv2.imread(str(path), cv2.IMREAD_COLOR)
-    return cv2.cvtColor(image, cv2.COLOR_BGR2RGB) if image is not None else None
+    if path is None:
+        return None
+    try:
+        image = cv2.imread(str(path), cv2.IMREAD_COLOR)
+        return cv2.cvtColor(image, cv2.COLOR_BGR2RGB) if image is not None else None
+    except (cv2.error, OSError):
+        return None
 
 
 def appearance_chunk(args):
@@ -223,6 +228,11 @@ def appearance_chunk(args):
     results = []
     for path, blob, transform in candidates:
         image = load_keyframe(path)
+        if image is None:
+            # No image is different from a readable image with no detected face:
+            # neither appearance term contributes, including the missing-face prior.
+            results.append((None, None, None, None))
+            continue
         similarity = None
         yaw = None
         status = detector_status
