@@ -39,7 +39,8 @@ def test_app_sliders_forward_weights_and_show_status(tmp_path, monkeypatch):
     app = app_module.build_app(engine)
     sliders = {getattr(c, "label", None): c for c in app.blocks.values()
                if c.__class__.__name__ == "Slider"}
-    assert sliders["Interior structure weight"].value == engine.config.structure_weight
+    # The structure term stays configurable (TOML / CLI) but has no slider in the UI.
+    assert "Interior structure weight" not in sliders
     assert sliders["Face orientation weight"].value == engine.config.face_weight
     handler = next(dep.fn for dep in app.fns.values()
                    if dep.fn is not None and dep.fn.__name__ == "do_search")
@@ -47,8 +48,8 @@ def test_app_sliders_forward_weights_and_show_status(tmp_path, monkeypatch):
     mask = np.zeros((80, 100), dtype=bool)
     mask[40:56, 50:70] = True
     state = {"prepared": image, "items": [{"mask": mask}]}
-    result = handler("0: item", state, "exact", 0, 0, 5, 1, 1, 0, 0, True, 0.15, 0.75)
-    assert (seen[-1].structure_weight, seen[-1].face_weight) == (0.15, 0.75)
+    result = handler("0: item", state, "exact", 0, 0, 5, 1, 1, 0, 0, True, 0.75)
+    assert (seen[-1].structure_weight, seen[-1].face_weight) == (engine.config.structure_weight, 0.75)
     assert "Appearance: structure 0.15; face 0.75" in result[1]
 
 

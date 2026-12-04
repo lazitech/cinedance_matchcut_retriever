@@ -591,7 +591,6 @@ def build_app(engine: QueryEngine | None = None, **engine_kwargs):
             mode = gr.Radio(list(MATCH_MODES), value=cfg.default_mode, label="Mode",
                             info="Soft allows any transform; medium and hard progressively limit it; exact matches in place.")
             semantic = gr.Slider(-1, 1, value=float(cfg.semantic_weight), step=0.05, label="Semantic preference (prefer different class ← ignore → prefer same class)")
-            structure_weight = gr.Slider(0, 1, value=float(cfg.structure_weight), step=0.05, label="Interior structure weight")
             face_weight = gr.Slider(0, 1, value=float(cfg.face_weight), step=0.05, label="Face orientation weight")
             min_subject = gr.Slider(0, 1, value=float(getattr(cfg, "min_subject_score", 0.5)), step=0.05, label="Minimum subject score")
             language_only = gr.Checkbox(value=bool(cfg.languages), label=language_label)
@@ -662,11 +661,11 @@ def build_app(engine: QueryEngine | None = None, **engine_kwargs):
             values = _limit_slider_values(cfg, mode_value)
             return tuple(gr.update(value=value, interactive=active) for value in values)
 
-        def do_search(choice, st, mode_value, semantic_value, min_subject_value, k_value, min_s, max_s, trans, rot, language_value=None, structure_value=None, face_value=None):
+        def do_search(choice, st, mode_value, semantic_value, min_subject_value, k_value, min_s, max_s, trans, rot, language_value=None, face_value=None):
             if not st or st.get("prepared") is None or not choice:
                 return [], "Click the query image first.", {}, None, no_download, None, ""
             idx = int(str(choice).split(":", 1)[0]); item = st["items"][idx]
-            results, t, warns = engine.search(st["prepared"], item["mask"], mode_value, semantic_value, int(k_value), min_s, max_s, trans, rot, min_subject_value, language_value, structure_weight=structure_value, face_weight=face_value)
+            results, t, warns = engine.search(st["prepared"], item["mask"], mode_value, semantic_value, int(k_value), min_s, max_s, trans, rot, min_subject_value, language_value, face_weight=face_value)
             gallery_items = [_result_gallery_item(engine, st["prepared"], item["mask"], r, rank)
                              for rank, r in enumerate(results, 1)]
             msg = "\n".join(f"⚠️ {w}" for w in warns) if warns else ""
@@ -684,7 +683,7 @@ def build_app(engine: QueryEngine | None = None, **engine_kwargs):
             query = {"mask": item["mask"], "transform": st.get("transform"), "orig_shape": st.get("orig_shape"),
                      "original": st.get("original"),
                      "params": {"mode": mode_value or cfg.default_mode, "candidate_mask": idx, "semantic": semantic_value,
-                                "structure_weight": structure_value, "face_weight": face_value,
+                                "face_weight": face_value,
                                 "min_subject_score": min_subject_value, "english_only": language_value, "k": int(k_value),
                                 "limits": {"min_scale": min_s, "max_scale": max_s, "max_translate_frac": trans, "max_rot_deg": rot}
                                 if mode_value in {"medium", "hard"} else None}}
@@ -747,7 +746,7 @@ def build_app(engine: QueryEngine | None = None, **engine_kwargs):
         image.select(on_select, [image], [prepared_view, candidates, warnings, state], queue=False)
         candidates.change(on_candidate, [candidates, state], [prepared_view, state])
         mode.change(on_mode_change, [mode], [min_scale, max_scale, max_translate, max_rot], queue=False)
-        search_btn.click(do_search, [candidates, state, mode, semantic, min_subject, k, min_scale, max_scale, max_translate, max_rot, language_only, structure_weight, face_weight], [gallery, timings, breakdown, result_state, bundle_btn, search_query, bundle_status])
+        search_btn.click(do_search, [candidates, state, mode, semantic, min_subject, k, min_scale, max_scale, max_translate, max_rot, language_only, face_weight], [gallery, timings, breakdown, result_state, bundle_btn, search_query, bundle_status])
         gallery.select(on_result, [result_state], [breakdown, video_info, video, bundle_btn, selection, bundle_status]).then(
             make_bundle, [selection, search_query, bundle_path], [bundle_btn, bundle_path, bundle_status])
     # Gradio only serves files from cwd/temp unless the directory is allowed at launch.
