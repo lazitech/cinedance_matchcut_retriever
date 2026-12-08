@@ -361,6 +361,27 @@ def test_clip_video_links_full_source_named_with_hit_frame(tmp_path):
     assert missing_path is None and "source video is missing" in (engine.last_message or "")
 
 
+def test_allowed_paths_include_only_resolved_video_file_link_parents(tmp_path):
+    engine, video_root = _clip_engine(tmp_path)
+    source_a, source_b, other = (tmp_path / name for name in ("source_a", "source_b", "other"))
+    for directory in (source_a, source_b, other):
+        directory.mkdir()
+    for source in (source_a / "first.mp4", source_a / "duplicate.mp4", source_b / "second.mp4"):
+        source.write_bytes(b"video")
+        (video_root / source.name).symlink_to(source)
+    (other / "notes.txt").write_text("not a video")
+    (video_root / "notes.txt").symlink_to(other / "notes.txt")
+    (video_root / "directory.mp4").symlink_to(other, target_is_directory=True)
+    (video_root / "missing.mp4").symlink_to(other / "missing.mp4")
+
+    allowed = engine.allowed_paths()
+    assert allowed.count(str(source_a.resolve())) == 1
+    assert allowed.count(str(source_b.resolve())) == 1
+    assert str(other.resolve()) not in allowed
+    for name in ("first.mp4", "second.mp4"):
+        assert str((video_root / name).resolve().parent) in allowed
+
+
 def test_hit_frame_falls_back_to_actual_fps(tmp_path):
     def drop_frame(df):
         df = df.drop(columns=["frame_idx"])

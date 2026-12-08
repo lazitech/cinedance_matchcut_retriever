@@ -507,12 +507,24 @@ class QueryEngine:
     def allowed_paths(self) -> list[str]:
         """Directories Gradio must be allowed to serve files from.
 
-        Gradio resolves symlinks before its allow-list check, so the video root itself
-        must be listed for the clip symlinks to be served.
+        Gradio resolves symlinks before its allow-list check, so both the video root
+        and the target directories of its video file links must be listed.
         """
         allowed = [str(self.video_cache_dir), str(self.clip_link_dir), str(self.bundle_dir)]
         if self.paths is not None:
-            allowed.append(str(Path(self.paths.video_root)))
+            root = Path(self.paths.video_root)
+            allowed.append(str(root))
+            targets = set()
+            if root.is_dir():
+                with os.scandir(root) as entries:
+                    for entry in entries:
+                        try:
+                            if entry.name.lower().endswith(".mp4") and entry.is_symlink() and entry.is_file():
+                                targets.add(str(Path(entry.path).resolve(strict=True).parent))
+                        except OSError:
+                            # Ignore broken or concurrently removed links.
+                            continue
+            allowed.extend(path for path in sorted(targets) if path not in allowed)
         return allowed
 
 
