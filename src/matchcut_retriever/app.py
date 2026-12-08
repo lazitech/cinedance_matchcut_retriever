@@ -593,7 +593,8 @@ def build_app(engine: QueryEngine | None = None, **engine_kwargs):
             semantic = gr.Slider(-1, 1, value=float(cfg.semantic_weight), step=0.05, label="Semantic preference (prefer different class ← ignore → prefer same class)")
             face_weight = gr.Slider(0, 1, value=float(cfg.face_weight), step=0.05, label="Face orientation weight")
             min_subject = gr.Slider(0, 1, value=float(getattr(cfg, "min_subject_score", 0.5)), step=0.05, label="Minimum subject score")
-            language_only = gr.Checkbox(value=bool(cfg.languages), label=language_label)
+            language_only = gr.Checkbox(value=bool(cfg.languages), label=language_label,
+                                        info="Curated uploads are always included, regardless of dialogue language.")
             k = gr.Slider(5, 100, value=min(100, max(5, cfg.k)), step=1, label="K (one result per source clip)" if cfg.dedupe == "clip" else "K (one result per shot)")
         initial_limits = cfg.limits_for("medium")
         initial_active = cfg.default_mode in {"medium", "hard"}

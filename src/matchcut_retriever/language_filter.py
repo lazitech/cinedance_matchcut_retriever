@@ -20,6 +20,11 @@ def read_clip_languages(root: Path, object_clip_ids):
         missing = int((~pd.Index(object_clip_ids).unique().isin(frame.clip_id)).sum())
         if missing:
             return labels, "stale", f"{missing} clips with objects missing from clip_language.csv; rerun language labeling"
+        curated_path = Path(root) / "curated_clips.txt"
+        if curated_path.is_file():
+            curated = {line.strip() for line in curated_path.read_text(encoding="utf-8").splitlines() if line.strip()}
+            for clip_id in curated.intersection(labels):
+                labels[clip_id] = ("curated", labels[clip_id][1])
         return labels, "valid", "ok"
     except Exception as exc:
         # Parser exceptions can contain source rows; never include dataset text.
@@ -31,6 +36,7 @@ def passing_clip_ids(labels, languages, keep_no_speech=False):
     allowed = set(languages)
     return {
         clip_id for clip_id, (category, lang) in labels.items()
-        if (category in {"speech", "short"} and lang in allowed)
+        if category == "curated"
+        or (category in {"speech", "short"} and lang in allowed)
         or (category == "no_speech" and keep_no_speech)
     }

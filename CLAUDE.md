@@ -132,6 +132,8 @@ bakeoff/、eval/           实验输出
 
 ### 6.2 查询
 
+**手选上传素材（2026-12-07 用户确认）**：本次 Drive ZIP 中的 21 个视频全部参与默认搜索，不受英语对白过滤限制。活跃库的 `curated_clips.txt` 保存显式纳入的 clip ID；不伪造英语标签，主体过滤照常生效。导入与合并约定见 `docs/curated-imports.md`。
+
 1. 读入查询图，自动去掉黑边（自己实现，参考 `auto_matchcut` 的 `framing.detect_active_area`），缩放到分析分辨率。
 2. 用 SAM2.1 在用户点击处出多个候选 mask，用户选一个。
 3. 按第 6.1 节同样的方法算查询对象的几何、形状指纹和 CLIP 向量。
