@@ -61,7 +61,13 @@
 
 ### 3.3 检索库（我们生成的）
 
-根目录 `/data2/lvanzhe/matchcut_library/`（**不放在 /data0**，那里的空间留给下载任务）。`raw/annotations/` 放官方 JSON，所有库共用；每个检索库各有一个子目录，即 `configs/local.toml` 里的 `library_root`。开发集是 `dev500/`（从现有 clip 中按固定种子随机抽 500 个，名单在 `dev500/clips.txt`），全量库以后另建 `full/`。每个库目录的结构：
+- **Drive 手选素材入库（2026-12-07 用户要求，12-08 UTC 执行）**：`drive-download-20261208T055829Z-1-001.zip` 的 21 段视频已上传并建库，合计 491.01 s。CPU 用 PySceneDetect AdaptiveDetector 检出 135 个镜头，按既有 ≥1 s 规则处理其中 108 个，抽出 324 帧（分割阶段跳过 1 张低质量帧）；Mask2Former + SAM2 生成 4,421 个对象，BiRefNet 后 1,204 个主体分 ≥0.5。5 段 VFR 素材先转换为 CFR H.264，其余重封装为 MP4，原件保留。
+- **本次新整库代次**：`/data2/lvanzhe/matchcut_library/full_20261208/`，沿用原库 9,717 个 clip 的完成分块并加入 21 个手选 clip；共 5,417,237 个对象，PCA / subject / language 状态均 valid。`curated_clips.txt` 让这 21 段无条件通过语种过滤，仍受主体过滤。默认语种候选为 7,991 个 clip。21 段各抽一个主体 mask 做 exact 检索，均 rank 1、IoU 1（这是入库回归检查，不是泛化效果评估）。
+- **导入产物**：`/data2/lvanzhe/matchcut_library/imports/drive_20261208/` 下保存 `source.zip`、原件 `raw/`、兼容视频 `videos/`、原文件名与内容哈希的 `manifest.json`、自动镜头 `annotations/`、独立批次库 `library/`、`validation.json` 及 `pipeline.log`。`video_union/`、`annotation_union/` 将原 CineDance 与新素材组合起来；不会在 CineDance 源目录写文件。
+- **上线验收**：21 段逐一检索检查通过；经服务 HTTP 实测新、旧原视频范围请求均 206，完整素材包下载 200，ZIP CRC、视频字节及 PNG 尺寸验证通过；VPS 隧道配置检查确认新服务可达。服务命令的 Python 路径为绝对路径，维护时按模块名和配置路径识别进程，或读 `published.json`，不要再依赖仅匹配相对 `.venv/bin/python` 的旧 pgrep 表达式。
+- **共享文件约束**：新库的 `parts/<clip_id>` 和 `keyframes/<clip_id>` 通过符号链接复用旧 `full/` 及本批 `library/` 的文件，**不能删除这些来源目录或本次 union 目录**。网页继续以 `full/local.toml` 为入口配置，已将它指向新库；之前的配置备份在导入目录的 `previous_live_config.toml`。服务 PID 和切换结果记录在 `published.json`，运行日志仍在 `full/app.log`。今后的维护须以入口配置里的实际 `library_root` 为准，不能假设仍是旧 `full/`。
+
+根目录 `/data2/lvanzhe/matchcut_library/`（**不放在 /data0**，那里的空间留给下载任务）。`raw/annotations/` 放官方 JSON，所有库共用；每个检索库各有一个子目录，即 `configs/local.toml` 里的 `library_root`。开发集是 `dev500/`（从现有 clip 中按固定种子随机抽 500 个，名单在 `dev500/clips.txt`），早期全量库位于 `full/`，当前活跃代次见上。每个库目录的结构：
 
 ```
 clips.txt                 本库包含的 video_id
